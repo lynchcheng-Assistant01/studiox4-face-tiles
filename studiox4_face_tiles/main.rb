@@ -32,7 +32,8 @@ module FaceTiles
   # 目的：打開檔案就知道是誰做的、用什麼參數做的。
   # 誠實話：這是**辨識與嚇阻**，不是防拷貝 —— Ruby 外掛是明碼，任何檢查都拿得掉。
   # 真正有用的是「戳印跟著幾何走」：屬性字典存在 .skp 裡，轉手、改名、重新群組都還在。
-  VERSION = '1.6.1'
+  VERSION  = '1.7.0'
+  TOOLNAME = 'X4面磁磚分割系統'
   # 作者／網址／版權／字典名一律取自共用層（studiox4_shared.rb），
   # 這樣以後新增的 StudioX4 外掛改一處就好。共用層沒載入時退回本地值。
   AUTHOR     = defined?(StudioX4::AUTHOR)     ? StudioX4::AUTHOR     : 'StudioX4 乘四建築師事務所'
@@ -54,9 +55,9 @@ module FaceTiles
 
   # 勾縫不做模型（空縫），所以沒有勾縫材質 —— 縫裡看到的就是打底
   MAT = {
-    tile:  ['SX4_磁磚',   [214, 209, 200]],
-    base:  ['SX4_打底',   [168, 164, 158]],
-    trim:  ['SX4_收邊條', [148, 150, 155]]
+    tile:  ['X4_磁磚',   [214, 209, 200]],
+    base:  ['X4_打底',   [168, 164, 158]],
+    trim:  ['X4_收邊條', [148, 150, 155]]
   }
 
   # L 型角條（鳩尾接用）—— Lynch 2026-08-07 指定，兩個值固定不開放調整
@@ -827,7 +828,8 @@ module FaceTiles
       root = model.active_entities
       box = root.add_group
       bl = o[:bond] == :stack ? '' : " #{o[:bond_label].to_s[/錯縫 \S+/] || o[:bond]}"
-      box.name = "面磁磚分割 #{o[:mod_u_mm].round}×#{o[:mod_v_mm].round}#{bl}"
+      box.name = StudioX4.gname('磁磚分割',
+                                "#{o[:mod_u_mm].round}×#{o[:mod_v_mm].round}#{bl}")
       ents = box.entities
       # 數位戳印：群組本身、以及模型層級各蓋一次
       stamp!(box, o)
@@ -961,7 +963,7 @@ module FaceTiles
   def self.finish(faces, datum, dir, opts)
     r = generate_on(faces, datum, dir, opts)
     unless r[:ok]
-      UI.messagebox("未執行：#{r[:msg]}")
+      StudioX4.say_error(TOOLNAME, r[:msg])
       return
     end
     # 把「無法對齊」的面選起來，使用者才知道是哪幾面（只報第幾個面沒人對得上）
@@ -1022,7 +1024,7 @@ module FaceTiles
        d[:bond] || blist.first, d[:corner]],
       ['', '', '', '', '', '對縫（縫交點落在放樣點）|對心（磚中心落在放樣點）',
        blist.join('|'), clist.join('|')],
-      "StudioX4 面磁磚分割 v#{VERSION}（已選 #{faces.length} 個面）"
+      StudioX4.title(TOOLNAME, VERSION, "已選 #{faces.length} 個面")
     )
     return unless res
     @last = { mod_u: res[0], mod_v: res[1], grout: res[2], tile_t: res[3],
@@ -1040,7 +1042,8 @@ module FaceTiles
     #   以後多個 StudioX4 外掛就會各自開一個。一律走共用層的 StudioX4.menu。
     m = StudioX4.respond_to?(:menu) ? StudioX4.menu : UI.menu('Extensions').add_submenu('StudioX4')
     m.add_item('面磁磚分割…') { prompt }
-    m.add_item('關於 面磁磚分割…') { UI.messagebox(about_text, MB_OK) }
+    # 「關於」由共用層統一放在分頁最後，每支外掛不要各放一個
+    StudioX4.register_tool(TOOLNAME, VERSION) if StudioX4.respond_to?(:register_tool)
     file_loaded(__FILE__)
   end
 
