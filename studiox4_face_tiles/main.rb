@@ -32,7 +32,7 @@ module FaceTiles
   # 目的：打開檔案就知道是誰做的、用什麼參數做的。
   # 誠實話：這是**辨識與嚇阻**，不是防拷貝 —— Ruby 外掛是明碼，任何檢查都拿得掉。
   # 真正有用的是「戳印跟著幾何走」：屬性字典存在 .skp 裡，轉手、改名、重新群組都還在。
-  VERSION  = '1.8.1'
+  VERSION  = '1.8.2'
   TOOLNAME = 'X4面磁磚分割系統'
   # 作者／網址／版權／字典名一律取自共用層（studiox4_shared.rb），
   # 這樣以後新增的 StudioX4 外掛改一處就好。共用層沒載入時退回本地值。
@@ -991,7 +991,11 @@ module FaceTiles
       #    2026-08-14 同事的機器連當 7 次就是這個原因；我的機器模型小、跑得快，
       #    GC 還沒回收就結束了，所以一直沒重現。
       #    正解：延到下一個事件迴圈，讓 callback 先乾淨返回。
-      UI.start_timer(0, false) do
+      # ⚠ 延遲**不可以用 0**。Windows 版 SketchUp 的 0 秒 timer 有機會同步立即觸發，
+      #   那就等於沒有延後 —— callback 還在堆疊上，當機照舊。
+      #   給 0.1 秒，保證是從訊息迴圈觸發、callback 已經乾淨返回。
+      #   （Mac 上兩者沒差，所以本機測不出來；同事是 Windows。）
+      UI.start_timer(0.1, false) do
         begin
           FaceTiles.finish(faces.select(&:valid?), d, dv, opts)
         rescue StandardError => e
