@@ -3,7 +3,7 @@
 #  © 2026 StudioX4 乘四建築師事務所 — https://www.studiox4.com
 #  作者：程禮譽 Lynch Cheng / StudioX4
 #  本外掛與其產生的幾何均帶有 StudioX4 數位戳印（屬性字典 "StudioX4"）。
-#  未經授權不得移除本標示或散布修改版本。
+#  免費供非商業使用。修改、再散布和商業使用須另行授權。詳見 LICENSE.txt。
 # ============================================================================
 #
 # 選取房間的多個面（地板＋牆面）→ 指定放樣點 → 依模數貼 3D 磁磚，地磚牆磚對縫。
@@ -23,8 +23,9 @@ module StudioX4
                         '地磚與牆磚自動對縫，對不到的面明確警示。打底＋磁磚雙層 3D，厚度可調；' \
                         '支援齊縫／錯縫（running bond）與三種凸角收法。' \
                         '產生的每個群組都帶 StudioX4 數位戳印。' \
+                        '免費供非商業使用，修改及商業使用須另行授權。' \
                         'https://www.studiox4.com'
-      ext.version   = '1.9.0'
+      ext.version   = '1.9.1'
       ext.creator   = 'StudioX4 乘四建築師事務所（www.studiox4.com）'
       ext.copyright = '© 2026 StudioX4 — https://www.studiox4.com'
       Sketchup.register_extension(ext, true)
