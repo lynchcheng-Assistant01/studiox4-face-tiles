@@ -32,7 +32,7 @@ module FaceTiles
   # 目的：打開檔案就知道是誰做的、用什麼參數做的。
   # 誠實話：這是**辨識與嚇阻**，不是防拷貝 —— Ruby 外掛是明碼，任何檢查都拿得掉。
   # 真正有用的是「戳印跟著幾何走」：屬性字典存在 .skp 裡，轉手、改名、重新群組都還在。
-  VERSION  = '1.8.0'
+  VERSION  = '1.8.1'
   TOOLNAME = 'X4面磁磚分割系統'
   # 作者／網址／版權／字典名一律取自共用層（studiox4_shared.rb），
   # 這樣以後新增的 StudioX4 外掛改一處就好。共用層沒載入時退回本地值。
@@ -973,11 +973,31 @@ module FaceTiles
     def run(dir, view)
       Sketchup.status_text = ''
       model = view.model
-      model.select_tool(nil)
       # InputPoint 給的是全域座標，face.vertices 是編輯情境的區域座標 —— 不換算會整批偏移
-      et = model.edit_transform
-      inv = et.inverse
-      FaceTiles.finish(@faces, @datum.transform(inv), dir.transform(inv), @opts)
+      inv = model.edit_transform.inverse
+      # ⚠⚠ 先把需要的東西複製成**區域變數**，不要在延後執行時再碰 @ivar。
+      #    這個 tool 物件馬上就會被銷毀，@faces / @opts 到時候可能已經不存在。
+      faces = @faces.to_a
+      opts  = @opts
+      d     = @datum.transform(inv)
+      dv    = dir.transform(inv)
+      model.select_tool(nil)
+      # ⚠⚠ 絕對不可以在這裡直接跑幾何運算。
+      #    `select_tool(nil)` 是在**這個 tool 自己的 onLButtonDown 裡**呼叫的，
+      #    SketchUp 會在 callback 還在堆疊上時就把 tool 物件拆掉；後面若繼續跑
+      #    大量 Ruby（產生上千片磚）＋ 開 modal 訊息框，等於踩在已釋放的框架上，
+      #    會**硬當在 Ruby 直譯器**（Windows 上是 x64-ucrt-ruby320），
+      #    而且不是可捕捉的例外 —— 日誌裡什麼錯誤都不會留下。
+      #    2026-08-14 同事的機器連當 7 次就是這個原因；我的機器模型小、跑得快，
+      #    GC 還沒回收就結束了，所以一直沒重現。
+      #    正解：延到下一個事件迴圈，讓 callback 先乾淨返回。
+      UI.start_timer(0, false) do
+        begin
+          FaceTiles.finish(faces.select(&:valid?), d, dv, opts)
+        rescue StandardError => e
+          UI.messagebox("#{TOOLNAME}\n\n產生磁磚時發生錯誤：\n#{e.class}: #{e.message}")
+        end
+      end
     end
   end
 
