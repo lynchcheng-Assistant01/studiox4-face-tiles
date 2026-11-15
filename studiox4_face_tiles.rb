@@ -24,7 +24,7 @@ module StudioX4
                         '支援齊縫／錯縫（running bond）與三種凸角收法。' \
                         '產生的每個群組都帶 StudioX4 數位戳印。' \
                         'https://www.studiox4.com'
-      ext.version   = '1.8.2'
+      ext.version   = '1.9.0'
       ext.creator   = 'StudioX4 乘四建築師事務所（www.studiox4.com）'
       ext.copyright = '© 2026 StudioX4 — https://www.studiox4.com'
       Sketchup.register_extension(ext, true)

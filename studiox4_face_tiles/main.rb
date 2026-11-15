@@ -8,7 +8,7 @@
 #
 # StudioX4 面磁磚分割 — main
 #
-# 用法：選取一個房間的多個面（地板＋牆面，數量與角度不限）→ 指定放樣點與方向 → 一鍵貼磚。
+# 用法：選取要貼磚的地板與牆面 → 指定放樣點與方向 → 貼磚。
 #
 # 幾何約定（Lynch 2026-08-06 拍板）
 #   * 「60×60 磚」的 60 是**模數**：網格 600 一格，勾縫 3mm 騎在格線上各佔 1.5mm，
@@ -24,6 +24,8 @@
 # ⚠ 一律用 Sketchup.require 且**不帶副檔名** —— Extension Warehouse 加密後檔案會變成
 #   .rbe，寫死 .rb 或用 require/require_relative 都會找不到檔。
 Sketchup.require(File.join(File.dirname(__FILE__), 'studiox4_shared'))
+Sketchup.require(File.join(File.dirname(__FILE__), 'planning'))
+Sketchup.require(File.join(File.dirname(__FILE__), 'tool'))
 
 module StudioX4
 module FaceTiles
@@ -32,7 +34,7 @@ module FaceTiles
   # 目的：打開檔案就知道是誰做的、用什麼參數做的。
   # 誠實話：這是**辨識與嚇阻**，不是防拷貝 —— Ruby 外掛是明碼，任何檢查都拿得掉。
   # 真正有用的是「戳印跟著幾何走」：屬性字典存在 .skp 裡，轉手、改名、重新群組都還在。
-  VERSION  = '1.8.2'
+  VERSION  = '1.9.0'
   TOOLNAME = 'X4面磁磚分割系統'
   # 作者／網址／版權／字典名一律取自共用層（studiox4_shared.rb），
   # 這樣以後新增的 StudioX4 外掛改一處就好。共用層沒載入時退回本地值。
@@ -101,6 +103,7 @@ module FaceTiles
       h['bond_label'] = o[:bond_label].to_s
       h['corner']     = o[:corner].to_s
       h['datum_mode'] = o[:mode].to_s
+      h['horizontal'] = o[:horizontal].to_s
     end
     h
   end
@@ -179,32 +182,22 @@ module FaceTiles
     Geom::Point3d.new(x / n, y / n, z / n)
   end
 
-  # 把 face（含內環開口）複製進 ents，可沿 off 平移
-  def self.copy_face(ents, face, off = nil)
-    tr = off ? Geom::Transformation.translation(off) : nil
-    pts = face.outer_loop.vertices.map { |v| tr ? v.position.transform(tr) : v.position }
-    f = ents.add_face(pts)
-    return nil unless f
-    bad = 0
-    face.loops.each do |lp|
+  def self.copy_face(ents, face)
+    base = ents.add_face(face.outer_loop.vertices.map(&:position))
+    raise GenerationError, '無法複製打底面。' unless base && base.valid?
+
+    loops = face.loops
+    loops.each do |lp|
       next if lp.outer?
-      ip = lp.vertices.map { |v| tr ? v.position.transform(tr) : v.position }
-      begin
-        hf = ents.add_face(ip)
-        if hf && hf.valid?
-          hf.erase!
-        else
-          bad += 1
-        end
-      rescue
-        bad += 1
-      end
+      opening = ents.add_face(lp.vertices.map(&:position))
+      raise GenerationError, '無法完整複製打底開口。' unless opening && opening.valid? && opening != base
+
+      opening.erase!
     end
-    # ⚠ 挖洞失敗以前是空 rescue 吞掉 —— 20mm 打底會把窗洞整片封死，
-    #   而磚層走 face.mesh 有洞，於是窗洞位置露出一片實心打底，全程無訊息。
-    @copy_face_holes_failed = bad
-    return nil unless f.valid?
-    f
+    unless base.valid? && base.loops.length == loops.length
+      raise GenerationError, '無法完整複製打底開口。'
+    end
+    base
   end
 
   # ============================ 面的局部座標系 ============================
@@ -226,10 +219,8 @@ module FaceTiles
 
     if n0.z.abs > HORIZ_COS
       # ---- 水平面（地板／天花，含洩水坡）----
-      # 厚度方向：地板往上、天花往下。用 FFL 判斷是哪一種，不信任面的法向朝向
-      # （SketchUp 畫圖時翻面極常見；照抄法向會把 30mm 構造長進樓板裡且俯視看不出來）
-      fz  = face.bounds.min.z.to_f
-      up  = fz <= ctx[:slab] + mm(1.0)     # 用樓板毛面判斷，不用 FFL（FFL 已含 30mm 完成面）
+      # Floor and ceiling roles come from the selected geometry or the dialog.
+      up  = ctx[:role] != :ceiling
       n   = ((n0.z > 0) == up) ? n0 : vscale(n0, -1.0)
       a1  = unit(vsub(u, vscale(n, u % n)))     # u 在面內的分量
       return { ok: false, why: '面幾何退化，無法建立座標系' } unless a1
@@ -254,7 +245,7 @@ module FaceTiles
       # 厚度方向：以地板輪廓判室內側（權威）；判不出來才退回「朝放樣點那一側」。
       # 不信任面的法向朝向（畫圖翻面極常見），也不能只信放樣點（柱子的側面會判反）。
       cen = face.bounds.center
-      sd  = interior_side(face, n0, ctx[:floorface])
+      sd  = interior_side(face, n0, ctx[:floorface], ctx[:work])
       sd  = ((vsub(datum, cen)) % n0) >= 0 ? 1.0 : -1.0 if sd.nil?
       n   = sd > 0 ? n0 : vscale(n0, -1.0)
       a2  = unit(vsub(z, vscale(n, z % n)))     # 面內的「上」
@@ -309,7 +300,7 @@ module FaceTiles
   # 改用地板輪廓當權威：地板面的多邊形就是房間的可用範圍（柱子的腳印本來就被挖掉了）。
   # 從牆的底線中點往兩側各推 50mm 投影到地板平面，哪一側落在地板裡面，哪一側就是室內。
   # 回傳 +1 / -1（相對 n0），無法判定時回傳 nil，由呼叫端退回放樣點法。
-  def self.interior_side(face, n0, floorfaces)
+  def self.interior_side(face, n0, floorfaces, work)
     ff = Array(floorfaces).select { |f| f && f.valid? }
     return nil if ff.empty?
     h = Geom::Vector3d.new(n0.x, n0.y, 0)
@@ -326,6 +317,7 @@ module FaceTiles
     cands << face.bounds.center
     inside = lambda do |m, sgn|
       ff.any? do |f0|
+        work.record(:classifications)
         q = Geom::Point3d.new(m.x + h.x * eps * sgn, m.y + h.y * eps * sgn, m.z)
                        .project_to_plane(f0.plane)
         begin
@@ -346,7 +338,7 @@ module FaceTiles
 
   # 一般半平面裁切：保留 c0 + c1*s + c2*t >= k 的部分
   def self.clip_halfplane(poly, c0, c1, c2, k)
-    return poly if c1.abs < 1e-12 && c2.abs < 1e-12
+    return c0 >= k ? poly : [] if c1.abs < 1e-12 && c2.abs < 1e-12
     val = lambda { |q| c0 + c1 * q[0] + c2 * q[1] - k }
     out = []
     prev = poly.last
@@ -419,41 +411,44 @@ module FaceTiles
   # 為什麼不用「另做一塊角磚再焊掉中間那道面」：試過，SketchUp 會把角磚底面跟鄰磚底面
   # 自動合併，導致「內部面」的判準失準 —— 條件嚴就焊不掉（留下兩條線），
   # 條件鬆就刪錯面把實體開 24 條破邊。移動頂點不刪任何面，實體全程封閉。
-  def self.miter_edge(ents, org, n, gp, gn, bt, tt)
+  def self.miter_edge(ents, org, n, corner, bt, tt)
     tol = mm(0.05)
-    vs = ents.grep(Sketchup::Face).flat_map { |f| f.valid? ? f.vertices : [] }.uniq.select { |v|
+    gp, gn, ev, elo, ehi = corner.values_at(:p0, :nb, :ev, :elo, :ehi)
+    vs = ents.grep(Sketchup::Face).flat_map { |f| f.valid? ? f.vertices : [] }.uniq.select do |v|
       p = v.position
-      (((p - org) % n) - (bt + tt)).abs < tol && (((p - gp) % gn) - bt).abs < tol }
+      d = p - gp
+      along = d % ev
+      along >= elo - tol && along <= ehi + tol &&
+        (((p - org) % n) - (bt + tt)).abs < tol && ((d % gn) - bt).abs < tol
+    end
     return 0 if vs.empty?
     ents.transform_entities(Geom::Transformation.translation(vscale(gn, tt)), vs)
     vs.length
   end
 
   # 一段稜柱：斷面 cross = [[dA,dB], …]，沿 ev 從 e0 擠到 e1
-  def self.corner_seg(ents, p0, na, nb, ev, cross, e0, e1)
+  def self.corner_seg(group, p0, na, nb, ev, cross, e0, e1)
     return nil if (e1 - e0).abs < mm(0.2)
     pts = cross.map { |da, db| wedge_pt(p0, na, nb, ev, da, db, e0) }
     return nil if pts.any?(&:nil?) || pts.length < 3
-    f = begin
-      ents.add_face(pts)
-    rescue
-      nil
-    end
+    ents = group.entities
+    f = ents.add_face(pts)
     return nil unless f && f.valid?
-    d = e1 - e0
-    # ⚠ 失敗時一定要把已經建好的平面清掉。留著就是一片**零厚度的假收邊條**，
-    #   還會被上材質 —— 看起來有做，湊近才發現是張紙。
-    begin
-      f.pushpull((f.normal % ev) > 0 ? d : -d)
-    rescue
-      f.erase! if f.valid?
-      return nil
-    end
-    unless f.valid? && f.edges.all? { |e| e.faces.length >= 2 }
-      f.erase! if f.valid?
-      return nil
-    end
-    f
+
+    depth = e1 - e0
+    f.pushpull((f.normal % ev) > 0 ? depth : -depth)
+    origin = pts.first
+    area = (1...(pts.length - 1)).sum do |i|
+      ((pts[i] - origin) * (pts[i + 1] - origin)) % ev
+    end.abs * 0.5
+    expected = area * depth.abs
+    volume = group.volume
+    volume > 0 && (volume - expected).abs <= [expected * 1e-5, mm(0.05)**3].max
+  end
+
+  def self.erase_loose_edges(ents)
+    loose = ents.grep(Sketchup::Edge).select { |edge| edge.faces.empty? }
+    ents.erase_entities(loose) unless loose.empty?
   end
 
   def self.cross(a, b, axis, val)
@@ -486,11 +481,16 @@ module FaceTiles
   end
 
   def self.area2d(pts)
+    signed_area2d(pts).abs
+  end
+
+  def self.signed_area2d(pts)
     return 0.0 if pts.length < 3
-    a = 0.0
-    n = pts.length
-    n.times { |i| j = (i + 1) % n; a += pts[i][0] * pts[j][1] - pts[j][0] * pts[i][1] }
-    a.abs * 0.5
+    x, y = pts.first
+    (1...(pts.length - 1)).sum do |i|
+      a, b = pts[i], pts[i + 1]
+      (a[0] - x) * (b[1] - y) - (b[0] - x) * (a[1] - y)
+    end * 0.5
   end
 
   def self.local(p, org, a1, a2)
@@ -503,45 +503,9 @@ module FaceTiles
   end
 
   # ============================ 單一面貼磚 ============================
-  def self.tile_one(model, ents, face, fr, o)
-    n = fr[:n]; a1 = fr[:a1]; a2 = fr[:a2]; org = fr[:o]
-    g  = o[:grout]; bt = o[:base_t]; tt = o[:tile_t]
-    half = g * 0.5
-    minarea = mm(2.0) * mm(2.0)
-
-    # 【對抗性審查修正】不再用「外環＋內環各自裁切、貼面再 erase 挖洞」——
-    # 開口角落落在磚內時，裁出來的洞會同時碰到磚的兩條邊，erase! 會把整片磚一起毀掉
-    # （每個窗角固定缺一片磚，而且原本是靜默的）。
-    # 改用 SketchUp 自己的三角網格：face.mesh 已經扣掉所有開口，而且三角形是凸的，
-    # 拿它當 Sutherland–Hodgman 的 subject 永遠不會產生自相交／橋接邊的退化。
-    mesh = face.mesh
-    tris = mesh.polygons.map { |pg|
-      pg.map { |ix| local(mesh.point_at(ix.abs), org, a1, a2) } }.select { |t| t.length >= 3 }
-    return [0, 0, ['面沒有可用的三角網格']] if tris.empty?
-    # 凸角：把磚往鄰面那一側延伸出去（面自己的輪廓到此為止，但構造要接過去）
-    unless (fr[:adds] || []).empty?
-      ap = tris.flatten(1)
-      as0, as1 = ap.map { |q| q[0] }.minmax
-      at0, at1 = ap.map { |q| q[1] }.minmax
-      pad = mm(500.0)
-      fr[:adds].each do |hps|
-        pg = box_polygon(hps, as0 - pad, at0 - pad, as1 + pad, at1 + pad)
-        tris << pg if pg.length >= 3
-      end
-    end
-    # 牆不貼到 FFL 以下
-    (fr[:keeps] || []).each do |c0, c1, c2, kk|
-      tris = tris.map { |t| clip_halfplane(t, c0, c1, c2, kk) }.select { |t| t.length >= 3 }
-    end
-    # 轉角退讓：挖掉「相鄰面構造實際佔住的方塊」（含退讓量），退出來的縫就是轉角那條線
-    (fr[:boxes] || []).each do |hps|
-      tris = tris.flat_map { |t| subtract_box(t, hps) }.select { |t| t.length >= 3 }
-    end
-    return [0, 0, ['整個面被轉角退讓裁光（相鄰面關係異常）']] if tris.empty?
-    allpt = tris.flatten(1)
-    smin, smax = allpt.map { |q| q[0] }.minmax
-    tmin, tmax = allpt.map { |q| q[1] }.minmax
-    cellarea = (fr[:p1] - g) * (fr[:p2] - g)
+  def self.tile_one(model, ents, face, fr, o, cells)
+    n, a1, a2, org = fr.values_at(:n, :a1, :a2, :o)
+    bt, tt = o.values_at(:base_t, :tile_t)
 
     fails = []
     # pushpull 失敗多半不 raise（回傳 nil），必須自己驗。
@@ -567,213 +531,187 @@ module FaceTiles
       true
     end
 
-    # ---- 打底：整面一塊 ----
-    gb = ents.add_group; gb.name = '打底'
-    @copy_face_holes_failed = 0
-    bf = copy_face(gb.entities, face)
-    if @copy_face_holes_failed.to_i > 0
-      fails << "打底: #{@copy_face_holes_failed} 個開口沒挖出來（窗洞會被打底封住）"
-    end
+    gb = nil
     if bt > mm(0.01)
-      if bf
-        bf.reverse! if (bf.normal % n) < 0
-        push.call(bf, bt, '打底')
-      else
-        fails << '打底: 複製面失敗'
-      end
-      gb.entities.grep(Sketchup::Face).each { |f| f.material = material(model, :base) }
-    else
-      gb.erase! if gb.valid?
+      gb = ents.add_group
+      gb.name = '打底'
+      bf = copy_face(gb.entities, face)
+      bf.reverse! if (bf.normal % n) < 0
+      raise GenerationError, '無法擠出打底。' unless push.call(bf, bt, '打底')
+      base_material = material(model, :base)
+      gb.entities.grep(Sketchup::Face).each { |f| f.material = base_material }
     end
 
-    # 勾縫不另做一層：磚縫就是空的，直接看到打底（Lynch 2026-08-06 指示）
-    off = bt > mm(0.01) ? Geom::Vector3d.new(n.x * bt, n.y * bt, n.z * bt) : nil
-
-    # ---- 磁磚：逐格裁切後擠出（獨立 group，不與勾縫互相干涉）----
-    gt = ents.add_group; gt.name = '磁磚'
+    gt = ents.add_group
+    gt.name = '磁磚'
     tents = gt.entities
-    torg = off ? org.offset(off) : org
-    p1 = fr[:p1]; p2 = fr[:p2]; o1 = fr[:off1]; o2 = fr[:off2]
-    bf = o[:bond_frac].to_f
-    j0 = ((tmin - o2) / p2).floor - 1
-    j1 = ((tmax - o2) / p2).ceil + 1
-    ntile = 0; nclip = 0
-    # 錯縫（running bond）：列在外圈，因為每一列的 s 起點都不一樣。
-    # 位移量 = (列號 × 比例) 取小數 × 模數 ⇒ 1/2 交替、1/3 三循環，依此類推。
-    (j0..j1).each do |j|
-      rt0 = o2 + j * p2 + half
-      rt1 = o2 + (j + 1) * p2 - half
-      next if rt1 <= tmin || rt0 >= tmax
-      sh = if bf.abs < 1e-9
-             0.0
-           else
-             r = (j * bf) % 1.0
-             r < 0 ? (r + 1.0) * p1 : r * p1
-           end
-      i0 = ((smin - o1 - sh) / p1).floor - 1
-      i1 = ((smax - o1 - sh) / p1).ceil + 1
-      (i0..i1).each do |i|
-        rs0 = o1 + sh + i * p1 + half
-        rs1 = o1 + sh + (i + 1) * p1 - half
-        next if rs1 <= smin || rs0 >= smax
-        pieces = []
-        pa = 0.0
-        tris.each do |tri|
-          cp = sh_clip(tri, rs0, rt0, rs1, rt1)
-          next if cp.length < 3
-          ar = area2d(cp)
-          next if ar < mm(0.05) * mm(0.05)
-          pieces << cp
-          pa += ar
-        end
-        next if pieces.empty? || pa < minarea
-        made = []
-        bad = false
-        pieces.each do |cp|
-          begin
-            nf = tents.add_face(cp.map { |q| world(torg, a1, a2, q[0], q[1]) })
-            made << nf if nf && nf.valid?
-          rescue => e
-            fails << "磚(#{i},#{j}): #{e.class}"
-            bad = true
-          end
-        end
-        if made.empty?
-          fails << "磚(#{i},#{j}): 建面失敗" unless bad
-          next
-        end
-        # 把同平面的內部邊合併回一片磚（相鄰磚之間有勾縫間隙，不會誤併到隔壁）
-        made.flat_map { |f| f.valid? ? f.edges : [] }.uniq.each do |e|
-          e.erase! if e.valid? && e.faces.length == 2
-        end
-        surv = made.select(&:valid?).uniq
-        okc = 0
-        surv.each do |f|
-          f.reverse! if (f.normal % n) < 0
-          if push.call(f, tt, "磚(#{i},#{j})")
-            okc += 1
-          else
-            f.erase! if f.valid?   # 別留 0 厚假磚（會被上磁磚材質、俯視看不出來）
-          end
-        end
-        next if okc == 0
-        ntile += 1
-        nclip += 1 if (pa - cellarea).abs > minarea
+    torg = org.offset(n, bt)
+    # Stitch complex outlines in an almost-empty collection before filling it
+    # with closed prisms. This preserves the topology around openings/corners.
+    simple, fragments = cells.partition { |cell| cell[:parts].length == 1 }
+    fragments.each do |cell|
+      label = "第 #{cell[:key].reverse.join(', ')} 格"
+      made = cell[:parts].map do |poly|
+        new_face = tents.add_face(poly.map { |s, t| world(torg, a1, a2, s, t) })
+        raise GenerationError, "#{label}建面失敗。" unless new_face && new_face.valid?
+        new_face
+      end
+      made.flat_map { |f| f.valid? ? f.edges : [] }.uniq.each do |edge|
+        edge.erase! if edge.valid? && edge.faces.length == 2
+      end
+      survivors = made.select(&:valid?).uniq
+      raise GenerationError, "#{label}無法合併裁切面。" if survivors.empty?
+      survivors.each do |f|
+        f.reverse! if (f.normal % n) < 0
+        raise GenerationError, "#{label}擠出失敗。" unless push.call(f, tt, label)
       end
     end
+    # The native face stitcher can leave construction edges in the cut-out
+    # region. They have no adjacent faces and are safe to remove in bulk.
+    erase_loose_edges(tents) if fragments.any?
+    if simple.any?
+      if tents.respond_to?(:build)
+        tents.build { |builder| simple.each { |cell| add_tile_prism(builder, cell[:parts].first, torg, a1, a2, n, tt) } }
+      else
+        simple.each do |cell|
+          poly = cell[:parts].first
+          part = tents.add_face(poly.map { |s, t| world(torg, a1, a2, s, t) })
+          raise GenerationError, '無法建立磁磚底面。' unless part && part.valid?
+          part.reverse! if (part.normal % n) < 0
+          raise GenerationError, '無法擠出磁磚。' unless push.call(part, tt, '磁磚')
+        end
+      end
+    end
+
     # ---- 凸角的角落元件（只由主面蓋，避免兩面各蓋一次）----
-    gtrim = nil
     (fr[:corns] || []).each do |cn|
       p0 = cn[:p0]; ev = cn[:ev]; nb = cn[:nb]
       elo = cn[:elo]; ehi = cn[:ehi]
       # ① 打底轉角填充：實物上打底是連續的，不會斷在轉角（Lynch 2026-08-06）
-      if cn[:main] && bt > mm(0.01) && gb.valid?
+      if cn[:main] && gb && gb.valid?
         sq = [[0.0, 0.0], [bt, 0.0], [bt, bt], [0.0, bt]]
+        # The fill meets the backing at its edge. Giving it its own solid
+        # prevents push/pull merging the touching faces into an open shell.
+        fill = gb.entities.add_group
+        fill.name = '轉角打底'
         fails << "轉角：打底填角沒做出來" \
-          unless corner_seg(gb.entities, p0, n, nb, ev, sq, elo, ehi)
-        gb.entities.grep(Sketchup::Face).each { |f| f.material = material(model, :base) }
+          unless corner_seg(fill, p0, n, nb, ev, sq, elo, ehi)
+        fill.entities.grep(Sketchup::Face).each { |f| f.material = base_material }
       end
       lo = bt; hi = bt + tt
       case o[:corner]
-      when :butt
+      when :butt, :trim
         next unless cn[:main]
-        # ② 鳩尾接：兩邊的磚都露出斷面，角上一支 L 型角條把兩個斷面包起來。
-        #    外角落在「兩面打底外表面」的交點，兩腳各長「磚厚＋突出量」，料厚固定。
-        lt = mm(L_TRIM_T_MM); lg = tt + mm(L_TRIM_OUT_MM)
-        gtrim ||= begin
-          gg = ents.add_group; gg.name = '收邊條'; gg
+        trim = ents.add_group
+        trim.name = '收邊條'
+        if o[:corner] == :butt
+          lt = mm(L_TRIM_T_MM)
+          lg = tt + mm(L_TRIM_OUT_MM)
+          contour = [[lo, lo], [lo + lg, lo], [lo + lg, lo + lt], [lo + lt, lo + lt],
+                     [lo + lt, lo + lg], [lo, lo + lg]]
+        else
+          contour = [[lo, lo], [hi, lo], [hi, hi], [lo, hi]]
         end
-        fails << "轉角：L 型角條沒做出來" \
-          unless corner_seg(gtrim.entities, p0, n, nb, ev,
-                            [[lo, lo], [lo + lg, lo], [lo + lg, lo + lt], [lo + lt, lo + lt],
-                             [lo + lt, lo + lg], [lo, lo + lg]], elo, ehi)
-      when :trim
-        next unless cn[:main]
-        # ③ 收邊條：斷面 = 磚厚見方的金屬條，整支連續（不隨磚縫斷開）
-        gtrim ||= begin
-          gg = ents.add_group; gg.name = '收邊條'; gg
-        end
-        fails << "轉角：收邊條沒做出來" \
-          unless corner_seg(gtrim.entities, p0, n, nb, ev,
-                            [[lo, lo], [hi, lo], [hi, hi], [lo, hi]], elo, ehi)
+        fails << '轉角收邊條未形成封閉幾何。' unless corner_seg(trim, p0, n, nb, ev, contour, elo, ehi)
+        trim_material = material(model, :trim)
+        trim.entities.grep(Sketchup::Face).each { |f| f.material = trim_material }
       when :miter
         # ③ 45° 對接：把角落那片整磚的外緣端邊往外推一個磚厚，端面就變成 45°
-        nv = miter_edge(tents, org, n, p0, nb, bt, tt)
+        nv = miter_edge(tents, org, n, cn, bt, tt)
         dbg("    45°對接：推移 #{nv} 個外緣頂點")
         # ⚠ 推不到頂點 = 使用者指定的收角方式根本沒發生。
         #   原本只有 dbg（正常使用時 @dbg 是 nil）＝完全無聲。
         fails << "轉角：45° 對接沒生效（角落那片磚可能被裁掉了）" if nv.zero?
       end
     end
-    gtrim.entities.grep(Sketchup::Face).each { |f| f.material = material(model, :trim) } if gtrim
 
     # ⚠ 磁磚**故意不上材質**（Lynch 2026-08-10 指定）—— 讓同事自己貼。
     #   SketchUp 的規則：對群組上材質時，只會套用到**沒有材質**的面。
     #   所以留白反而讓「選整個磚層一次刷上去」變得直觀；先上了灰色反而擋路。
     #   打底與收邊條保留材質，才分得出構造層次。
-    dbg("  面局部 s[#{to_mm(smin).round(1)}..#{to_mm(smax).round(1)}] t[#{to_mm(tmin).round(1)}..#{to_mm(tmax).round(1)}]mm" \
-        "　磚 #{ntile} 片（其中裁切 #{nclip} 片）#{fails.empty? ? '' : "　⚠失敗 #{fails.length}"}")
-    dbg("    失敗明細：#{fails.first(6).inspect}") unless fails.empty?
-    [ntile, nclip, fails]
+    raise GenerationError, fails.join('、') unless fails.empty?
+    unless tents.grep(Sketchup::Edge).all? { |edge| edge.faces.length == 2 }
+      raise GenerationError, '磁磚未形成完整的封閉幾何。'
+    end
   end
 
-  # ============================ 主流程 ============================
-  # opts(mm): mod_u, mod_v, grout, tile_t, base_t, mode(:joint|:center)
-  # datum: Geom::Point3d, dir: Geom::Vector3d（水平）
-  def self.generate_on(faces, datum, dir, opts, silent = false)
-    model = Sketchup.active_model
-    o = sanitize(opts)
-    faces = faces.select { |f| f.is_a?(Sketchup::Face) && f.valid? }
-    return { ok: false, msg: '選取的面已失效或不是面（可能中途被刪除／Undo）' } if faces.empty?
-    z = Geom::Vector3d.new(0, 0, 1)
-    dh = Geom::Vector3d.new(dir.x, dir.y, 0)
-    return { ok: false, msg: '兩點重合或方向垂直，無法決定磚縫方向' } if dh.length.to_f < 1e-9
-    u = unit(dh)
-    v = unit(z * u)
-
-    notes = []
-    floors = faces.select { |f| f.normal.z.abs > HORIZ_COS }
-    if floors.empty?
-      slab = faces.map { |f| f.bounds.min.z }.min
-      notes << format('選取內容沒有水平面，改以最低點 Z=%.1fmm 當樓板面', to_mm(slab))
-    else
-      slab = floors.map { |f| f.bounds.min.z }.min
-      lv = floors.map { |f| (to_mm(f.bounds.min.z) / 5.0).round }.uniq
-      if lv.length > 1
-        hs = floors.map { |f| to_mm(f.bounds.min.z).round(1) }.uniq.sort
-        notes << format('選取內有 %d 種高度的水平面（%s mm），牆磚一律以最低者 %.1fmm 起算；' \
-                        '不同高度的區域請分批執行', lv.length, hs.inspect, to_mm(slab))
+  def self.add_tile_prism(builder, poly, origin, a1, a2, n, thickness)
+    lower = poly.map { |s, t| world(origin, a1, a2, s, t) }
+    lower.reverse! if signed_area2d(poly) * ((a1 * a2) % n) < 0
+    upper = lower.map { |point| point.offset(n, thickness) }
+    unless builder.add_face(lower.reverse) && builder.add_face(upper)
+      raise GenerationError, '無法寫入磁磚的頂面或底面。'
+    end
+    lower.each_index do |i|
+      j = (i + 1) % lower.length
+      unless builder.add_face([lower[i], lower[j], upper[j], upper[i]])
+        raise GenerationError, '無法寫入磁磚的側面。'
       end
     end
-    # 牆磚由「完成面地板」起算（Lynch 2026-08-06）：師傅是站在貼好的地磚上放樣，
-    # 不是從樓板毛面。FFL = 樓板面 + 打底 + 磚厚；第一列牆磚才會是完整的一片。
-    ffl = slab + o[:base_t] + o[:tile_t]
+  end
 
-    # 判牆的室內側要用「最低那一層水平面」的輪廓（柱子的腳印本來就被挖掉了）
-    ffaces = floors.select { |f| (f.bounds.min.z.to_f - slab.to_f).abs < mm(1.0) }
+  # Build the plan before starting an undoable model operation.
+  def self.prepare_plan(request, datum, dir, opts, &progress)
+    problem = request.problem
+    return { ok: false, msg: problem } if problem
 
-    half_shift = o[:mode] == :center ? 0.5 : 0.0
-    ctx = { u: u, v: v, datum: datum, ffl: ffl, slab: slab, floorface: ffaces,
-            mod_u: o[:mod_u], mod_v: o[:mod_v],
-            off_u: half_shift * o[:mod_u], off_v: half_shift * o[:mod_v] }
-
-    # 先估片數
-    est = 0
-    frames = []
-    faces.each do |f|
-      fr = frame_for(f, ctx)
-      frames << [f, fr]
-      next unless fr[:ok]
-      a = f.area
-      est += (a / (fr[:p1] * fr[:p2])).ceil + 4
+    options = sanitize(opts)
+    work = Workload.new(&progress)
+    faces = request.faces
+    neighbors = selected_neighbors(faces, work)
+    source_geometry = faces.map do |face|
+      work.record(:sources)
+      face_signature(face)
     end
+    dir = auto_dir(faces, work) if dir == :auto
+    direction = unit(Geom::Vector3d.new(dir.x, dir.y, 0))
+    return { ok: false, msg: '兩點重合或方向垂直，無法決定磚縫方向。' } unless direction
+    frames, ffl, notes = face_frames(faces, datum, direction, options, neighbors, work)
+    prepare_corners(frames, neighbors, options, work)
+
+    skipped = []
+    jobs = []
+    frames.each_with_index do |(face, frame), i|
+      unless frame[:ok]
+        skipped << [i + 1, frame[:why], face]
+        next
+      end
+      cells = tile_cells(face, frame, options, work)
+      if cells.empty?
+        skipped << [i + 1, '裁切後沒有可生成的磁磚。', face]
+        next
+      end
+      if options[:corner] == :miter && frame[:corns].any?
+        vertices = cells.sum { |cell| cell[:parts].sum(&:length) * 2 }
+        work.record(:miters, vertices * frame[:corns].length)
+      end
+      jobs << [face, frame, cells, i + 1]
+    end
+    if jobs.empty?
+      detail = skipped.first(6).map { |index, why, _| "第 #{index} 個面　#{why}" }
+      return { ok: false, msg: (['沒有可生成的磁磚。'] + detail).join("\n"), skipped: skipped }
+    end
+
+    tiles = jobs.sum { |_, _, cells, _| cells.length }
+    if !Sketchup::Entities.method_defined?(:build) && tiles > WARN_TILES
+      return { ok: false, msg: '這個 SketchUp 版本一次最多處理 4,000 片。請分批執行。' }
+    end
+    { ok: true, jobs: jobs, skipped: skipped, ffl: ffl, notes: notes,
+      options: options, work: work.counts, tiles: tiles, source_geometry: source_geometry }
+  rescue GenerationError => error
+    { ok: false, msg: error.message }
+  end
+
+  def self.prepare_corners(frames, neighbors, o, work)
     # ---- 轉角退讓：決定每一對相鄰面誰通、誰退 ----
     # 規則：牆 > 地板／天花（牆磚做到地板，地磚頂到牆磚面，牆的分割才能從 FFL 起算不被切）；
     #      牆與牆之間，面積大的優先；面積相同時用選取順序。
     # 退讓量 = 對方構造厚（打底＋磚）＋ 一個勾縫寬 → 退出來的縫就是轉角那條線。
     back = o[:base_t] + o[:tile_t] + o[:grout]
-    pri = frames.map { |f, fr| fr[:ok] ? (fr[:kind] == :wall ? 2 : 1) : -1 }
-    frames.each_with_index do |(fa, fra), ia|
+    pri = frames.map { |_, fr| fr[:ok] ? (fr[:kind] == :wall ? 2 : 1) : -1 }
+    areas = frames.map { |face, _| face.area }
+    points = frames.map { |face, _| face.vertices.map(&:position) }
+    frames.each_with_index do |(_, fra), ia|
       next unless fra[:ok]
       # 牆不貼到 FFL 以下（t 是沿面內「上」、從 FFL 起算）：否則會在地板構造背後
       # 生出一片看不到的碎磚。t >= 0 ⇒ [c0, c1, c2, k] = [0, 0, 1, 0]
@@ -781,12 +719,12 @@ module FaceTiles
       boxes = []
       adds  = []
       corns = []
-      frames.each_with_index do |(fb, frb), ib|
-        next if ia == ib || !frb[:ok]
-        shared = fa.edges & fb.edges
-        next if shared.empty?                         # 只處理真的相鄰的面
+      neighbors[ia].each do |ib, shared|
+        frb = frames[ib][1]
+        next unless frb[:ok]
+        work.record(:classifications, points[ia].length + points[ib].length + shared.length)
         gn = frb[:n]
-        gp = fb.vertices.first.position
+        gp = points[ib].first
         c1 = fra[:a1] % gn
         c2 = fra[:a2] % gn
         next if c1.abs < 1e-9 && c2.abs < 1e-9        # 兩面平行，不會撞
@@ -798,12 +736,12 @@ module FaceTiles
         k0 = (fra[:o] - gp) % ev
         # 凹角還是凸角：看 fa 有沒有伸進 fb 的室內側。
         # 凸角時 fa 整片都在 fb 平面的外側（d ≤ 0），兩邊構造只在稜線相碰、不重疊。
-        dv = fa.vertices.map { |vx| (vx.position - gp) % gn }
+        dv = points[ia].map { |point| (point - gp) % gn }
         convex = dv.max <= mm(0.01)
         wins = if pri[ib] != pri[ia]
                  pri[ib] > pri[ia]
-               elsif (fb.area - fa.area).abs > 1e-9
-                 fb.area > fa.area
+               elsif (areas[ib] - areas[ia]).abs > 1e-9
+                 areas[ib] > areas[ia]
                else
                  ib < ia
                end
@@ -813,7 +751,7 @@ module FaceTiles
           # 三種收法的磚都一樣：延伸到「對方打底的外表面」為止，露出自己的斷面；
           # 差別在角上放什麼（L 型角條／口字型收邊條／把外緣頂點推成 45°）。
           ext = o[:base_t]
-          qs2 = fb.vertices.map { |vx| (vx.position - gp) % ev }
+          qs2 = points[ib].map { |point| (point - gp) % ev }
           smin2, smax2 = shared.flat_map { |e|
             [(e.start.position - gp) % ev, (e.end.position - gp) % ev] }.minmax
           qmin2 = [qs2.min, smin2].max
@@ -840,7 +778,7 @@ module FaceTiles
         next if depth <= mm(0.01)
         # 沿共用邊方向把方塊限制在 fb 真正存在的那一段 ——
         # 少了這一段就是全域半平面：柱子兩個對面的牆會給地板互相矛盾的約束，整片裁光。
-        qs = fb.vertices.map { |vx| (vx.position - gp) % ev }
+        qs = points[ib].map { |point| (point - gp) % ev }
         qmin, qmax = qs.minmax
         boxes << [[ c0,  c1,  c2, 0.0],                # d >= 0（fb 的室內側）
                   [-c0, -c1, -c2, -depth],             # d <= 退讓量
@@ -851,53 +789,84 @@ module FaceTiles
       fra[:adds]  = adds
       fra[:corns] = corns
     end
+  end
 
-    if est > WARN_TILES && !silent
-      r = UI.messagebox("預估將生成約 #{est} 片磁磚，可能較慢。要繼續嗎？", MB_OKCANCEL)
-      return { ok: false, msg: '使用者取消' } if r == IDCANCEL
+  def self.apply_plan(request, plan, changes)
+    return plan unless plan[:ok]
+    problem = request.problem
+    return { ok: false, msg: problem } if problem
+    if changes.changed? || !same_geometry?(request, plan)
+      return { ok: false, msg: '模型在貼磚前已變更，請重新放樣。' }
     end
 
-    model.start_operation('StudioX4 面磁磚分割', true)
-    begin
-      root = model.active_entities
-      box = root.add_group
-      bl = o[:bond] == :stack ? '' : " #{o[:bond_label].to_s[/錯縫 \S+/] || o[:bond]}"
-      box.name = StudioX4.gname('磁磚分割',
-                                "#{o[:mod_u_mm].round}×#{o[:mod_v_mm].round}#{bl}")
-      ents = box.entities
-      # 數位戳印：群組本身、以及模型層級各蓋一次
-      stamp!(box, o)
-      if StudioX4.respond_to?(:stamp_model!)
-        StudioX4.stamp_model!(model, TOOLNAME, VERSION)
-      else
-        stamp!(model, o)
-      end
-      tot_t = tot_g = 0
-      done = 0
-      skipped = []
-      allfails = []
-      frames.each_with_index do |(f, fr), i|
-        unless fr[:ok]
-          skipped << [i + 1, fr[:why], f]
-          next
-        end
-        nt, nc, fl = tile_one(model, ents, f, fr, o)
-        tot_t += nt; tot_g += nc; done += 1
-        allfails << [i + 1, fl] unless fl.nil? || fl.empty?
-      end
-      model.commit_operation
-      { ok: true, faces: done, skipped: skipped, tiles: tot_t, clipped: tot_g,
-        fails: allfails, notes: notes,
-        group: box, ffl: ffl,
-        tile_size: [o[:mod_u_mm] - o[:grout_mm], o[:mod_v_mm] - o[:grout_mm]] }
-    rescue => e
-      model.abort_operation
-      { ok: false, msg: "#{e.class}: #{e.message}" }
+    model = request.model
+    o = plan[:options]
+    started = model.start_operation('StudioX4 面磁磚分割', true)
+    return { ok: false, msg: 'SketchUp 無法開始貼磚操作。' } unless started
+    # Starting an operation can flush a previous extension's pending model edit.
+    unless request.current? && !changes.changed? && same_geometry?(request, plan)
+      return { ok: false, msg: '模型在貼磚前已變更，請重新放樣。' }
     end
+
+    box = model.active_entities.add_group
+    bond = o[:bond] == :stack ? '' : " #{o[:bond_label].to_s[/錯縫 \S+/] || o[:bond]}"
+    box.name = StudioX4.gname('磁磚分割', "#{o[:mod_u_mm].round}×#{o[:mod_v_mm].round}#{bond}")
+    ents = box.entities
+    plan[:jobs].each do |face, frame, cells, index|
+      begin
+        tile_one(model, ents, face, frame, o, cells)
+      rescue StandardError => error
+        raise GenerationError, "第 #{index} 個面　#{error.message}"
+      end
+    end
+
+    stamp!(box, o)
+    if StudioX4.respond_to?(:stamp_model!)
+      StudioX4.stamp_model!(model, TOOLNAME, VERSION)
+    else
+      stamp!(model, o)
+    end
+    committed = model.commit_operation
+    raise GenerationError, 'SketchUp 未能提交貼磚操作。' unless committed
+
+    { ok: true, faces: plan[:jobs].length, skipped: plan[:skipped], tiles: plan[:tiles],
+      clipped: plan[:jobs].sum { |_, _, cells, _| cells.count { |cell| cell[:clipped] } },
+      fails: [], notes: plan[:notes], group: box, ffl: plan[:ffl], work: plan[:work],
+      tile_size: [o[:mod_u_mm] - o[:grout_mm], o[:mod_v_mm] - o[:grout_mm]] }
+  rescue StandardError => error
+    dbg(error.full_message)
+    { ok: false, msg: "#{error.message} 已取消本批寫入。" }
+  ensure
+    model.abort_operation if started && !committed
+  end
+
+  def self.generate_on(faces, datum, dir, opts, silent = false)
+    request = TileRequest.new(Sketchup.active_model, faces)
+    problem = request.problem
+    return { ok: false, msg: problem } if problem
+
+    observer = TileModelChanges.new
+    request.model.add_observer(observer)
+    plan = prepare_plan(request, datum, dir, opts)
+    return plan unless plan[:ok]
+    if !silent && !confirm_work(plan)
+      return { ok: false, cancelled: true, msg: '使用者取消' }
+    end
+    apply_plan(request, plan, observer)
+  rescue StandardError => error
+    dbg(error.full_message)
+    { ok: false, msg: error.message }
+  ensure
+    request.model.remove_observer(observer) if observer
   end
 
   def self.sanitize(opts)
-    cl = lambda { |x, lo, hi| [[x.to_f, lo].max, hi].min }
+    cl = lambda do |x, lo, hi|
+      number = x.to_f
+      raise GenerationError, '磁磚尺寸必須是有限的數值。' unless number.finite?
+
+      [[number, lo].max, hi].min
+    end
     mu = cl.call(opts[:mod_u], MIN_MOD_MM, MAX_MOD_MM)
     mv = cl.call(opts[:mod_v], MIN_MOD_MM, MAX_MOD_MM)
     # 勾縫 0 會讓相鄰磚共邊、在同一群組內互相焊接，行為不可預期 → 下限 0.5mm
@@ -907,110 +876,20 @@ module FaceTiles
     cn = opts[:corner]
     cn = :butt unless CORNER_MODES.any? { |k, _| k == cn }
     bd = BOND_MODES.find { |k, _, _| k == opts[:bond] } || BOND_MODES.first
+    horizontal = HORIZONTAL_MODES.any? { |k, _| k == opts[:horizontal] } ? opts[:horizontal] : :auto
     { mod_u: mm(mu), mod_v: mm(mv), grout: mm(g), tile_t: mm(tt), base_t: mm(bt),
-      mode: (opts[:mode] || :joint), corner: cn,
+      mode: (opts[:mode] || :joint), corner: cn, horizontal: horizontal,
       bond: bd[0], bond_frac: bd[1], bond_label: bd[2],
       mod_u_mm: mu, mod_v_mm: mv, grout_mm: g, tile_t_mm: tt, base_t_mm: bt }
   end
 
-  # ============================ 放樣點工具 ============================
-  class DatumTool
-    def initialize(faces, opts)
-      @faces = faces; @opts = opts
-      @ip = Sketchup::InputPoint.new
-      @ip2 = Sketchup::InputPoint.new
-      @datum = nil
-    end
-
-    def activate
-      @datum = nil
-      Sketchup.status_text = '① 點一個放樣基準點（Esc 取消）'
-    end
-
-    def deactivate(view); view.invalidate; end
-
-    def onMouseMove(flags, x, y, view)
-      @datum ? @ip2.pick(view, x, y, @ip) : @ip.pick(view, x, y)
-      view.invalidate
-      Sketchup.vcb_value = ''
-    end
-
-    def onLButtonDown(flags, x, y, view)
-      if @datum.nil?
-        @ip.pick(view, x, y)
-        return unless @ip.valid?
-        @datum = @ip.position
-        Sketchup.status_text = '② 點第二點決定磚縫方向（或按 Enter 用地板最長邊）'
-      else
-        @ip2.pick(view, x, y, @ip)
-        return unless @ip2.valid?
-        run(@ip2.position - @datum, view)
-      end
-    end
-
-    def onReturn(view)
-      return if @datum.nil?
-      run(FaceTiles.auto_dir(@faces), view)
-    end
-
-    def onCancel(reason, view)
-      Sketchup.status_text = ''
-      view.model.select_tool(nil)
-    end
-
-    def draw(view)
-      @ip.draw(view) if @ip.valid?
-      if @datum
-        view.draw_points([@datum], 10, 4, 'red')
-        if @ip2.valid?
-          view.line_width = 2
-          view.drawing_color = 'red'
-          view.draw(GL_LINE_STRIP, [@datum, @ip2.position])
-        end
-      end
-    end
-
-    def run(dir, view)
-      Sketchup.status_text = ''
-      model = view.model
-      # InputPoint 給的是全域座標，face.vertices 是編輯情境的區域座標 —— 不換算會整批偏移
-      inv = model.edit_transform.inverse
-      # ⚠⚠ 先把需要的東西複製成**區域變數**，不要在延後執行時再碰 @ivar。
-      #    這個 tool 物件馬上就會被銷毀，@faces / @opts 到時候可能已經不存在。
-      faces = @faces.to_a
-      opts  = @opts
-      d     = @datum.transform(inv)
-      dv    = dir.transform(inv)
-      model.select_tool(nil)
-      # ⚠⚠ 絕對不可以在這裡直接跑幾何運算。
-      #    `select_tool(nil)` 是在**這個 tool 自己的 onLButtonDown 裡**呼叫的，
-      #    SketchUp 會在 callback 還在堆疊上時就把 tool 物件拆掉；後面若繼續跑
-      #    大量 Ruby（產生上千片磚）＋ 開 modal 訊息框，等於踩在已釋放的框架上，
-      #    會**硬當在 Ruby 直譯器**（Windows 上是 x64-ucrt-ruby320），
-      #    而且不是可捕捉的例外 —— 日誌裡什麼錯誤都不會留下。
-      #    2026-08-14 同事的機器連當 7 次就是這個原因；我的機器模型小、跑得快，
-      #    GC 還沒回收就結束了，所以一直沒重現。
-      #    正解：延到下一個事件迴圈，讓 callback 先乾淨返回。
-      # ⚠ 延遲**不可以用 0**。Windows 版 SketchUp 的 0 秒 timer 有機會同步立即觸發，
-      #   那就等於沒有延後 —— callback 還在堆疊上，當機照舊。
-      #   給 0.1 秒，保證是從訊息迴圈觸發、callback 已經乾淨返回。
-      #   （Mac 上兩者沒差，所以本機測不出來；同事是 Windows。）
-      UI.start_timer(0.1, false) do
-        begin
-          FaceTiles.finish(faces.select(&:valid?), d, dv, opts)
-        rescue StandardError => e
-          UI.messagebox("#{TOOLNAME}\n\n產生磁磚時發生錯誤：\n#{e.class}: #{e.message}")
-        end
-      end
-    end
-  end
-
-  def self.auto_dir(faces)
+  def self.auto_dir(faces, work = nil)
     fl = faces.select { |f| f.normal.z.abs > HORIZ_COS }
     pool = fl.empty? ? faces : fl
     best = nil; blen = -1
     pool.each do |f|
       f.edges.each do |e|
+        work.record(:axes) if work
         d = e.end.position - e.start.position
         d = Geom::Vector3d.new(d.x, d.y, 0)
         next if d.length.to_f < 1e-6
@@ -1022,8 +901,8 @@ module FaceTiles
     best || Geom::Vector3d.new(1, 0, 0)
   end
 
-  def self.finish(faces, datum, dir, opts)
-    r = generate_on(faces, datum, dir, opts)
+  def self.report_result(r, model)
+    return if r[:cancelled]
     unless r[:ok]
       StudioX4.say_error(TOOLNAME, r[:msg])
       return
@@ -1031,7 +910,7 @@ module FaceTiles
     # 把「無法對齊」的面選起來，使用者才知道是哪幾面（只報第幾個面沒人對得上）
     sk = r[:skipped].map { |a| a[2] }.compact.select(&:valid?)
     unless sk.empty?
-      sel = Sketchup.active_model.selection
+      sel = model.selection
       sel.clear
       sel.add(sk)
     end
@@ -1039,18 +918,11 @@ module FaceTiles
           "貼磚面數：#{r[:faces]}\n" \
           "磁磚 #{r[:tiles]} 片（整磚 #{r[:tile_size][0].round(1)}×#{r[:tile_size][1].round(1)} mm，其中裁切 #{r[:clipped]} 片）\n" \
           "磁磚**沒有上材質**，請自行貼圖（選整個磚層直接刷即可）\n" \
-          "完成面地板 FFL Z = #{(r[:ffl].to_f / 1.mm).round(1)} mm"
+          "最低完成面基準 Z = #{to_mm(r[:ffl]).round(1)} mm"
     r[:notes].to_a.each { |t| msg += "\nⓘ #{t}\n" }
     unless r[:skipped].empty?
-      msg += "\n\n⚠ 地板與牆面無法對齊，須手動調整（這些面未貼磚，已幫你選取起來）：\n"
-      r[:skipped].each { |a| msg += "　・第 #{a[0]} 個面：#{a[1]}\n" }
-      msg += "\n（原因是幾何限制：牆底線沒有平行網格軸時，\n" \
-             "　地磚縫切過牆底線的間距 ≠ 磚模數，不可能對縫。）"
-    end
-    unless r[:fails].to_a.empty?
-      tot = r[:fails].inject(0) { |a, x| a + x[1].length }
-      msg += "\n\n❌ 有 #{tot} 處生成失敗（磚可能缺片，請檢查）：\n"
-      r[:fails].first(6).each { |i, fl| msg += "　・第 #{i} 個面：#{fl.first(3).join('、')}#{fl.length > 3 ? " …等 #{fl.length} 處" : ''}\n" }
+      msg += "\n\n有 #{r[:skipped].length} 個面未貼磚，已選取供檢查。\n"
+      r[:skipped].first(12).each { |a| msg += "　・第 #{a[0]} 個面　#{a[1]}\n" }
     end
     UI.messagebox(msg)
   end
@@ -1058,45 +930,39 @@ module FaceTiles
   # ============================ 選單 ============================
   def self.prompt
     model = Sketchup.active_model
-    faces = model.selection.grep(Sketchup::Face)
-    if faces.empty?
-      UI.messagebox('請先選取要貼磚的面（地板＋牆面，數量不限），再執行本指令。')
+    faces = model ? model.selection.grep(Sketchup::Face) : []
+    request = TileRequest.new(model, faces)
+    if (problem = request.problem)
+      UI.messagebox(problem)
       return
-    end
-    # 在元件內編輯時，幾何會寫進 definition —— 共用同一元件的其他實例會一起長出磚，
-    # 但網格只對目前這一間有意義。直接擋掉。
-    path = model.active_path
-    if path && !path.empty?
-      host = path.last
-      if host.is_a?(Sketchup::ComponentInstance) && host.definition.instances.length > 1
-        UI.messagebox("目前在元件「#{host.definition.name}」內編輯，該元件有 " \
-                      "#{host.definition.instances.length} 個實例。\n" \
-                      '貼磚會寫進元件定義，其他實例會一起長出磚但網格相位不對。\n' \
-                      '請先「設定為唯一」（Make Unique）或退出元件再執行。')
-        return
-      end
     end
     clist = CORNER_MODES.map { |_, lbl| lbl }
     blist = BOND_MODES.map { |_, _, lbl| lbl }
+    hlist = HORIZONTAL_MODES.map(&:last)
     d = @last || { mod_u: 600, mod_v: 600, grout: 3, tile_t: 10, base_t: 20,
                    mode: '對縫（縫交點落在放樣點）', bond: blist.first, corner: clist.first }
     res = UI.inputbox(
       ['磁磚模數 寬 (mm)', '磁磚模數 長 (mm)', '勾縫寬 (mm)',
-       '磁磚厚 (mm)', '打底厚 (mm)', '放樣點語意', '排列方式', '凸角（外角）收法'],
+       '磁磚厚 (mm)', '打底厚 (mm)', '放樣點語意', '排列方式', '凸角（外角）收法', '水平面鋪貼方向'],
       [d[:mod_u], d[:mod_v], d[:grout], d[:tile_t], d[:base_t], d[:mode],
-       d[:bond] || blist.first, d[:corner]],
+       d[:bond] || blist.first, d[:corner], d[:horizontal] || hlist.first],
       ['', '', '', '', '', '對縫（縫交點落在放樣點）|對心（磚中心落在放樣點）',
-       blist.join('|'), clist.join('|')],
+       blist.join('|'), clist.join('|'), hlist.join('|')],
       StudioX4.title(TOOLNAME, VERSION, "已選 #{faces.length} 個面")
     )
     return unless res
+    if (problem = request.problem)
+      UI.messagebox(problem)
+      return
+    end
     @last = { mod_u: res[0], mod_v: res[1], grout: res[2], tile_t: res[3],
-              base_t: res[4], mode: res[5], bond: res[6], corner: res[7] }
+              base_t: res[4], mode: res[5], bond: res[6], corner: res[7], horizontal: res[8] }
     bkey = (BOND_MODES.find { |_, _, lbl| lbl == res[6].to_s } || BOND_MODES.first).first
     ckey = (CORNER_MODES.find { |_, lbl| lbl == res[7].to_s } || CORNER_MODES.first).first
+    hkey = (HORIZONTAL_MODES.find { |_, lbl| lbl == res[8].to_s } || HORIZONTAL_MODES.first).first
     opts = @last.merge(mode: res[5].to_s.start_with?('對心') ? :center : :joint,
-                       bond: bkey, corner: ckey)
-    model.select_tool(DatumTool.new(faces, opts))
+                       bond: bkey, corner: ckey, horizontal: hkey)
+    model.select_tool(DatumTool.new(request, opts))
   end
 
   unless file_loaded?(__FILE__)
