@@ -55,7 +55,7 @@ module FaceTiles
 
   # 勾縫不做模型（空縫），所以沒有勾縫材質 —— 縫裡看到的就是打底
   MAT = {
-    tile:  ['X4_磁磚',   [214, 209, 200]],
+    # 磁磚不列在這裡：故意不上材質，讓使用者自己貼（見 tile_one 尾端說明）
     base:  ['X4_打底',   [168, 164, 158]],
     trim:  ['X4_收邊條', [148, 150, 155]]
   }
@@ -185,16 +185,26 @@ module FaceTiles
     pts = face.outer_loop.vertices.map { |v| tr ? v.position.transform(tr) : v.position }
     f = ents.add_face(pts)
     return nil unless f
+    bad = 0
     face.loops.each do |lp|
       next if lp.outer?
       ip = lp.vertices.map { |v| tr ? v.position.transform(tr) : v.position }
       begin
         hf = ents.add_face(ip)
-        hf.erase! if hf && hf.valid?
+        if hf && hf.valid?
+          hf.erase!
+        else
+          bad += 1
+        end
       rescue
+        bad += 1
       end
     end
-    f.valid? ? f : ents.grep(Sketchup::Face).first
+    # ⚠ 挖洞失敗以前是空 rescue 吞掉 —— 20mm 打底會把窗洞整片封死，
+    #   而磚層走 face.mesh 有洞，於是窗洞位置露出一片實心打底，全程無訊息。
+    @copy_face_holes_failed = bad
+    return nil unless f.valid?
+    f
   end
 
   # ============================ 面的局部座標系 ============================
@@ -431,12 +441,18 @@ module FaceTiles
     end
     return nil unless f && f.valid?
     d = e1 - e0
+    # ⚠ 失敗時一定要把已經建好的平面清掉。留著就是一片**零厚度的假收邊條**，
+    #   還會被上材質 —— 看起來有做，湊近才發現是張紙。
     begin
       f.pushpull((f.normal % ev) > 0 ? d : -d)
     rescue
+      f.erase! if f.valid?
       return nil
     end
-    return nil unless f.valid? && f.edges.all? { |e| e.faces.length >= 2 }
+    unless f.valid? && f.edges.all? { |e| e.faces.length >= 2 }
+      f.erase! if f.valid?
+      return nil
+    end
     f
   end
 
@@ -452,15 +468,20 @@ module FaceTiles
     end
   end
 
+  # ⚠ 容差一定要**大於** SketchUp 自己的併點容差（0.001 inch ≈ 0.0254mm）。
+  #   原本用 1e-7 inch（≈2.5 奈米）：0.01mm 寬的細長裁磚不會被我併掉，
+  #   卻會被 SketchUp 併掉 → add_face 抱怨重複點 → 那片磚缺掉。
+  DEDUPE_TOL = 0.05.mm
   def self.dedupe(pts)
     return pts if pts.length < 2
+    t = DEDUPE_TOL
     o = []
     pts.each do |p|
       l = o.last
-      next if l && (p[0] - l[0]).abs < 1e-7 && (p[1] - l[1]).abs < 1e-7
+      next if l && (p[0] - l[0]).abs < t && (p[1] - l[1]).abs < t
       o << p
     end
-    o.pop if o.length > 1 && (o.first[0] - o.last[0]).abs < 1e-7 && (o.first[1] - o.last[1]).abs < 1e-7
+    o.pop if o.length > 1 && (o.first[0] - o.last[0]).abs < t && (o.first[1] - o.last[1]).abs < t
     o
   end
 
@@ -548,7 +569,11 @@ module FaceTiles
 
     # ---- 打底：整面一塊 ----
     gb = ents.add_group; gb.name = '打底'
+    @copy_face_holes_failed = 0
     bf = copy_face(gb.entities, face)
+    if @copy_face_holes_failed.to_i > 0
+      fails << "打底: #{@copy_face_holes_failed} 個開口沒挖出來（窗洞會被打底封住）"
+    end
     if bt > mm(0.01)
       if bf
         bf.reverse! if (bf.normal % n) < 0
@@ -644,7 +669,8 @@ module FaceTiles
       # ① 打底轉角填充：實物上打底是連續的，不會斷在轉角（Lynch 2026-08-06）
       if cn[:main] && bt > mm(0.01) && gb.valid?
         sq = [[0.0, 0.0], [bt, 0.0], [bt, bt], [0.0, bt]]
-        corner_seg(gb.entities, p0, n, nb, ev, sq, elo, ehi)
+        fails << "轉角：打底填角沒做出來" \
+          unless corner_seg(gb.entities, p0, n, nb, ev, sq, elo, ehi)
         gb.entities.grep(Sketchup::Face).each { |f| f.material = material(model, :base) }
       end
       lo = bt; hi = bt + tt
@@ -657,26 +683,34 @@ module FaceTiles
         gtrim ||= begin
           gg = ents.add_group; gg.name = '收邊條'; gg
         end
-        corner_seg(gtrim.entities, p0, n, nb, ev,
-                   [[lo, lo], [lo + lg, lo], [lo + lg, lo + lt], [lo + lt, lo + lt],
-                    [lo + lt, lo + lg], [lo, lo + lg]], elo, ehi)
+        fails << "轉角：L 型角條沒做出來" \
+          unless corner_seg(gtrim.entities, p0, n, nb, ev,
+                            [[lo, lo], [lo + lg, lo], [lo + lg, lo + lt], [lo + lt, lo + lt],
+                             [lo + lt, lo + lg], [lo, lo + lg]], elo, ehi)
       when :trim
         next unless cn[:main]
         # ③ 收邊條：斷面 = 磚厚見方的金屬條，整支連續（不隨磚縫斷開）
         gtrim ||= begin
           gg = ents.add_group; gg.name = '收邊條'; gg
         end
-        corner_seg(gtrim.entities, p0, n, nb, ev,
-                   [[lo, lo], [hi, lo], [hi, hi], [lo, hi]], elo, ehi)
+        fails << "轉角：收邊條沒做出來" \
+          unless corner_seg(gtrim.entities, p0, n, nb, ev,
+                            [[lo, lo], [hi, lo], [hi, hi], [lo, hi]], elo, ehi)
       when :miter
         # ③ 45° 對接：把角落那片整磚的外緣端邊往外推一個磚厚，端面就變成 45°
         nv = miter_edge(tents, org, n, p0, nb, bt, tt)
         dbg("    45°對接：推移 #{nv} 個外緣頂點")
+        # ⚠ 推不到頂點 = 使用者指定的收角方式根本沒發生。
+        #   原本只有 dbg（正常使用時 @dbg 是 nil）＝完全無聲。
+        fails << "轉角：45° 對接沒生效（角落那片磚可能被裁掉了）" if nv.zero?
       end
     end
     gtrim.entities.grep(Sketchup::Face).each { |f| f.material = material(model, :trim) } if gtrim
 
-    tents.grep(Sketchup::Face).each { |f| f.material = material(model, :tile) }
+    # ⚠ 磁磚**故意不上材質**（Lynch 2026-08-10 指定）—— 讓同事自己貼。
+    #   SketchUp 的規則：對群組上材質時，只會套用到**沒有材質**的面。
+    #   所以留白反而讓「選整個磚層一次刷上去」變得直觀；先上了灰色反而擋路。
+    #   打底與收邊條保留材質，才分得出構造層次。
     dbg("  面局部 s[#{to_mm(smin).round(1)}..#{to_mm(smax).round(1)}] t[#{to_mm(tmin).round(1)}..#{to_mm(tmax).round(1)}]mm" \
         "　磚 #{ntile} 片（其中裁切 #{nclip} 片）#{fails.empty? ? '' : "　⚠失敗 #{fails.length}"}")
     dbg("    失敗明細：#{fails.first(6).inspect}") unless fails.empty?
@@ -833,7 +867,11 @@ module FaceTiles
       ents = box.entities
       # 數位戳印：群組本身、以及模型層級各蓋一次
       stamp!(box, o)
-      stamp!(model, o)
+      if StudioX4.respond_to?(:stamp_model!)
+        StudioX4.stamp_model!(model, TOOLNAME, VERSION)
+      else
+        stamp!(model, o)
+      end
       tot_t = tot_g = 0
       done = 0
       skipped = []
@@ -976,6 +1014,7 @@ module FaceTiles
     msg = "完成\n\n" \
           "貼磚面數：#{r[:faces]}\n" \
           "磁磚 #{r[:tiles]} 片（整磚 #{r[:tile_size][0].round(1)}×#{r[:tile_size][1].round(1)} mm，其中裁切 #{r[:clipped]} 片）\n" \
+          "磁磚**沒有上材質**，請自行貼圖（選整個磚層直接刷即可）\n" \
           "完成面地板 FFL Z = #{(r[:ffl].to_f / 1.mm).round(1)} mm"
     r[:notes].to_a.each { |t| msg += "\nⓘ #{t}\n" }
     unless r[:skipped].empty?
