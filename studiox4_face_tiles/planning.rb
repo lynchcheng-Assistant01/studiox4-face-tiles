@@ -11,6 +11,10 @@ module FaceTiles
       tiles: 30_000, fragments: 2_000, vertices: 180_000, miters: 300_000
     }.freeze
 
+    LABELS = { edges: '選取邊數', joins: '面與面接合數', axes: '方向判斷邊數', sources: '來源面數',
+               classifications: '樓層判斷次數', polygons: '輪廓數', rows: '排磚列數', clips: '裁切格數',
+               tiles: '磁磚片數', fragments: '多片段磚數', vertices: '頂點數', miters: '對接頂點比對數' }.freeze
+
     attr_reader :counts
 
     def initialize(&progress)
@@ -22,7 +26,7 @@ module FaceTiles
     def record(kind, amount = 1)
       @counts[kind] += amount
       if @counts[kind] > LIMITS.fetch(kind)
-        raise GenerationError, '這批面的幾何量超過一次處理的上限。請縮小選取範圍、分區貼磚，或加大模數。'
+        raise GenerationError, "#{LABELS.fetch(kind)}超過單批上限 #{LIMITS.fetch(kind)}。請縮小選取範圍、分區貼磚，或加大模數。"
       end
       @steps += 1
       @progress.call(@counts[:clips]) if @progress && (@steps % 64).zero?
