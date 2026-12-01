@@ -14,6 +14,8 @@ v1.10.1 修正水平面對心錯縫，讓放樣點位於基準磚中心，從相
 
 目前提供的 `.rbz` 為未簽章版。SketchUp 設為「只載入已識別擴充功能」時，需要簽章版本。[SketchUp 載入政策](https://help.sketchup.com/en/extensions-loading-policy)
 
+v1.10.1 另通過 Windows 模擬驗收，包括中文路徑安裝與升級、兩層樓板 128 片、Enter 雙重回呼防重入，以及右鍵與 Esc 取消。詳見[複雜場景與平台覆蓋](https://github.com/lynchcheng-Assistant01/studiox4-sketchup-tools/tree/qa-windows-simulation-2026-12-01/docs/windows-simulation)。
+
 ## 使用
 
 1. 在同一個編輯層級選取地板及牆面。
