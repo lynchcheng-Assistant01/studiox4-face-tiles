@@ -339,13 +339,13 @@ module FaceTiles
 
   # 一般半平面裁切：保留 c0 + c1*s + c2*t >= k 的部分
   def self.clip_halfplane(poly, c0, c1, c2, k)
+    return [] if poly.empty?
     return c0 >= k ? poly : [] if c1.abs < 1e-12 && c2.abs < 1e-12
-    val = lambda { |q| c0 + c1 * q[0] + c2 * q[1] - k }
     out = []
     prev = poly.last
-    pv = val.call(prev)
+    pv = c0 + c1 * prev[0] + c2 * prev[1] - k
     poly.each do |cur|
-      cv = val.call(cur)
+      cv = c0 + c1 * cur[0] + c2 * cur[1] - k
       if cv >= 0
         if pv < 0
           r = pv / (pv - cv)
