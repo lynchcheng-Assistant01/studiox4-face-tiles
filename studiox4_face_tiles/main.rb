@@ -34,7 +34,7 @@ module FaceTiles
   # 目的：打開檔案就知道是誰做的、用什麼參數做的。
   # 誠實話：這是**辨識與嚇阻**，不是防拷貝 —— Ruby 外掛是明碼，任何檢查都拿得掉。
   # 真正有用的是「戳印跟著幾何走」：屬性字典存在 .skp 裡，轉手、改名、重新群組都還在。
-  VERSION  = '1.9.1'
+  VERSION  = '1.10.0'
   TOOLNAME = 'X4面磁磚分割系統'
   # 作者／網址／版權／字典名一律取自共用層（studiox4_shared.rb），
   # 這樣以後新增的 StudioX4 外掛改一處就好。共用層沒載入時退回本地值。
@@ -974,21 +974,22 @@ module FaceTiles
       UI.messagebox(problem)
       return
     end
-    @last = { mod_u: res[0], mod_v: res[1], grout: res[2], tile_t: res[3],
+    entered = { mod_u: res[0], mod_v: res[1], grout: res[2], tile_t: res[3],
               base_t: res[4], mode: res[5], bond: res[6], corner: res[7], horizontal: res[8] }
     bkey = (BOND_MODES.find { |_, _, lbl| lbl == res[6].to_s } || BOND_MODES.first).first
     ckey = (CORNER_MODES.find { |_, lbl| lbl == res[7].to_s } || CORNER_MODES.first).first
     hkey = (HORIZONTAL_MODES.find { |_, lbl| lbl == res[8].to_s } || HORIZONTAL_MODES.first).first
-    opts = @last.merge(mode: res[5].to_s.start_with?('對心') ? :center : :joint,
+    opts = entered.merge(mode: res[5].to_s.start_with?('對心') ? :center : :joint,
                        bond: bkey, corner: ckey, horizontal: hkey)
     normalized = sanitize(opts)
     if normalized[:adjustments].any?
       message = (normalized[:adjustments] + ['採用以上尺寸繼續放樣？']).join("\n")
       return if UI.messagebox(message, MB_OKCANCEL) == IDCANCEL
       [:mod_u, :mod_v, :grout, :tile_t, :base_t].each do |key|
-        opts[key] = @last[key] = normalized.fetch(:"#{key}_mm")
+        opts[key] = entered[key] = normalized.fetch(:"#{key}_mm")
       end
     end
+    @last = entered
     model.select_tool(DatumTool.new(request, opts))
   rescue GenerationError => error
     StudioX4.say_error(TOOLNAME, error.message)
