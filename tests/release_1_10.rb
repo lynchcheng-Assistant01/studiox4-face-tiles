@@ -8,8 +8,11 @@ module X4FaceTilesRelease
       bond: :stack, mode: :joint, corner: :butt, horizontal: :floor }
   end
 
-  def run(model)
-    raise '需要空白測試模型' unless model == Sketchup.active_model && !model.active_path && model.entities.length.zero?
+  # For fixture automation, supply the exact path of a disposable copy.
+  # Discard the test model afterwards. This suite leaves its sample tiles visible.
+  def run(model, scratch_path: nil)
+    disposable = model.path.empty? || (scratch_path && model.path == File.expand_path(scratch_path))
+    raise '需要空白測試模型' unless disposable && model == Sketchup.active_model && !model.active_path && model.entities.length.zero?
     checks = {}
     check = lambda do |name, &block|
       begin
