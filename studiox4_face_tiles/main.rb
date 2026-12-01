@@ -24,6 +24,7 @@
 # ⚠ 一律用 Sketchup.require 且**不帶副檔名** —— Extension Warehouse 加密後檔案會變成
 #   .rbe，寫死 .rb 或用 require/require_relative 都會找不到檔。
 Sketchup.require(File.join(File.dirname(__FILE__), 'studiox4_shared'))
+Sketchup.require(File.join(File.dirname(__FILE__), 'update_entry'))
 Sketchup.require(File.join(File.dirname(__FILE__), 'planning'))
 Sketchup.require(File.join(File.dirname(__FILE__), 'tool'))
 
@@ -34,7 +35,7 @@ module FaceTiles
   # 目的：打開檔案就知道是誰做的、用什麼參數做的。
   # 誠實話：這是**辨識與嚇阻**，不是防拷貝 —— Ruby 外掛是明碼，任何檢查都拿得掉。
   # 真正有用的是「戳印跟著幾何走」：屬性字典存在 .skp 裡，轉手、改名、重新群組都還在。
-  VERSION  = '1.10.1'
+  VERSION  = '1.11.0'
   TOOLNAME = 'X4面磁磚分割系統'
   # 作者／網址／版權／字典名一律取自共用層（studiox4_shared.rb），
   # 這樣以後新增的 StudioX4 外掛改一處就好。共用層沒載入時退回本地值。
@@ -1012,7 +1013,7 @@ module FaceTiles
     # ⚠ 千萬不要在這裡自己 add_submenu('StudioX4') —— 每呼叫一次就多一個同名分頁，
     #   以後多個 StudioX4 外掛就會各自開一個。一律走共用層的 StudioX4.menu。
     m = StudioX4.respond_to?(:menu) ? StudioX4.menu : UI.menu('Extensions').add_submenu('StudioX4')
-    m.add_item('面磁磚分割…') { prompt }
+    m.add_item('面磁磚分割…') { StudioX4.with_modeling_command { prompt } }
     # 「關於」由共用層統一放在分頁最後，每支外掛不要各放一個
     StudioX4.register_tool(TOOLNAME, VERSION) if StudioX4.respond_to?(:register_tool)
     file_loaded(__FILE__)

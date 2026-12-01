@@ -76,6 +76,7 @@ module FaceTiles
       @suspended = false
       @changes = TileModelChanges.new
       @request.model.add_observer(@changes)
+      StudioX4.modeling_tool_active(self, true)
       Sketchup.status_text = '點一個放樣基準點（Esc 取消）'
     end
 
@@ -244,6 +245,7 @@ module FaceTiles
     end
 
     def release_job
+      StudioX4.modeling_tool_active(self, false)
       @plan_steps = nil
       observer = @changes
       @changes = nil
