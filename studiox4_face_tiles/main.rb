@@ -668,6 +668,7 @@ module FaceTiles
     direction = unit(Geom::Vector3d.new(dir.x, dir.y, 0))
     return { ok: false, msg: '兩點重合或方向垂直，無法決定磚縫方向。' } unless direction
     frames, ffl, notes = face_frames(faces, datum, direction, options, neighbors, work)
+    notes.concat(options[:adjustments])
     prepare_corners(frames, neighbors, options, work)
 
     skipped = []
@@ -862,6 +863,7 @@ module FaceTiles
   end
 
   def self.sanitize(opts)
+    adjustments = []
     cl = lambda do |key, label, lo, hi|
       raw = opts.fetch(key, 0)
       number = Float(raw, exception: false)
@@ -869,7 +871,9 @@ module FaceTiles
         raise GenerationError, "#{label}必須填寫以 mm 為單位的數值。"
       end
 
-      [[number, lo].max, hi].min
+      value = number.clamp(lo, hi)
+      adjustments << "#{label}由 #{number.round(3)} 調整為 #{value.round(3)} mm。" if value != number
+      value
     end
     mu = cl.call(:mod_u, '模數寬', MIN_MOD_MM, MAX_MOD_MM)
     mv = cl.call(:mod_v, '模數長', MIN_MOD_MM, MAX_MOD_MM)
@@ -882,7 +886,7 @@ module FaceTiles
     bd = BOND_MODES.find { |k, _, _| k == opts[:bond] } || BOND_MODES.first
     horizontal = HORIZONTAL_MODES.any? { |k, _| k == opts[:horizontal] } ? opts[:horizontal] : :auto
     { mod_u: mm(mu), mod_v: mm(mv), grout: mm(g), tile_t: mm(tt), base_t: mm(bt),
-      mode: (opts[:mode] || :joint), corner: cn, horizontal: horizontal,
+      adjustments: adjustments, mode: (opts[:mode] || :joint), corner: cn, horizontal: horizontal,
       bond: bd[0], bond_frac: bd[1], bond_label: bd[2],
       mod_u_mm: mu, mod_v_mm: mv, grout_mm: g, tile_t_mm: tt, base_t_mm: bt }
   end
@@ -966,7 +970,17 @@ module FaceTiles
     hkey = (HORIZONTAL_MODES.find { |_, lbl| lbl == res[8].to_s } || HORIZONTAL_MODES.first).first
     opts = @last.merge(mode: res[5].to_s.start_with?('對心') ? :center : :joint,
                        bond: bkey, corner: ckey, horizontal: hkey)
+    normalized = sanitize(opts)
+    if normalized[:adjustments].any?
+      message = (normalized[:adjustments] + ['採用以上尺寸繼續放樣？']).join("\n")
+      return if UI.messagebox(message, MB_OKCANCEL) == IDCANCEL
+      [:mod_u, :mod_v, :grout, :tile_t, :base_t].each do |key|
+        opts[key] = @last[key] = normalized.fetch(:"#{key}_mm")
+      end
+    end
     model.select_tool(DatumTool.new(request, opts))
+  rescue GenerationError => error
+    StudioX4.say_error(TOOLNAME, error.message)
   end
 
   unless file_loaded?(__FILE__)
