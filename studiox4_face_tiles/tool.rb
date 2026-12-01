@@ -102,7 +102,9 @@ module FaceTiles
     def onMouseMove(_flags, x, y, view)
       return unless @phase == :picking
 
-      @datum ? @ip2.pick(view, x, y, @ip) : @ip.pick(view, x, y)
+      point = @datum ? @ip2 : @ip
+      @datum ? point.pick(view, x, y, @ip) : point.pick(view, x, y)
+      view.tooltip = point.valid? ? point.tooltip : ''
       view.invalidate
     end
 
@@ -117,6 +119,7 @@ module FaceTiles
         return unless @ip.valid?
 
         @datum = @ip.position
+        view.invalidate
         Sketchup.status_text = '點第二點決定磚縫方向，或按 Enter／右鍵採用最長邊'
       end
     end
@@ -152,6 +155,7 @@ module FaceTiles
 
       view.draw_points([@datum], 10, 4, 'red')
       if @ip2.valid?
+        @ip2.draw(view) if @ip2.display?
         view.line_width = 2
         view.drawing_color = 'red'
         view.draw(GL_LINE_STRIP, [@datum, @ip2.position])
