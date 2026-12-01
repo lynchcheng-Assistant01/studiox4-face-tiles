@@ -25,7 +25,7 @@ module StudioX4
                         '產生的每個群組都帶 StudioX4 數位戳印。' \
                         '免費供非商業使用，修改及商業使用須另行授權。' \
                         'https://www.studiox4.com'
-      ext.version   = '1.10.0'
+      ext.version   = '1.10.1'
       ext.creator   = 'StudioX4 乘四建築師事務所（www.studiox4.com）'
       ext.copyright = '© 2026 StudioX4 — https://www.studiox4.com'
       Sketchup.register_extension(ext, true)

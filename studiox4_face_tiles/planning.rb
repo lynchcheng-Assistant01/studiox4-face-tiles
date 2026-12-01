@@ -148,8 +148,9 @@ module FaceTiles
     thickness = opts[:base_t] + opts[:tile_t]
     center = opts[:mode] == :center ? 0.5 : 0.0
     v = unit(Geom::Vector3d.new(0, 0, 1) * u)
+    # 對心時讓第 0 列包含放樣點，錯縫的累進位移從相鄰列開始。
     ctx = { u: u, v: v, datum: datum, mod_u: opts[:mod_u], mod_v: opts[:mod_v],
-            off_u: center * opts[:mod_u], off_v: center * opts[:mod_v], work: work }
+            off_u: -center * opts[:mod_u], off_v: -center * opts[:mod_v], work: work }
     frames = faces.each_with_index.map do |face, i|
       if horizontal[i]
         next [face, frame_for(face, ctx.merge(role: roles[i]))]

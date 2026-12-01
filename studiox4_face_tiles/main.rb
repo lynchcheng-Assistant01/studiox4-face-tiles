@@ -34,7 +34,7 @@ module FaceTiles
   # 目的：打開檔案就知道是誰做的、用什麼參數做的。
   # 誠實話：這是**辨識與嚇阻**，不是防拷貝 —— Ruby 外掛是明碼，任何檢查都拿得掉。
   # 真正有用的是「戳印跟著幾何走」：屬性字典存在 .skp 裡，轉手、改名、重新群組都還在。
-  VERSION  = '1.10.0'
+  VERSION  = '1.10.1'
   TOOLNAME = 'X4面磁磚分割系統'
   # 作者／網址／版權／字典名一律取自共用層（studiox4_shared.rb），
   # 這樣以後新增的 StudioX4 外掛改一處就好。共用層沒載入時退回本地值。
@@ -220,12 +220,12 @@ module FaceTiles
 
     if n0.z.abs > HORIZ_COS
       # ---- 水平面（地板／天花，含洩水坡）----
-      # Floor and ceiling roles come from the selected geometry or the dialog.
-      up  = ctx[:role] != :ceiling
-      n   = ((n0.z > 0) == up) ? n0 : vscale(n0, -1.0)
-      a1  = unit(vsub(u, vscale(n, u % n)))     # u 在面內的分量
+      # 天花只改變擠出方向，列軸維持與地板相同，讓錯縫相位一致。
+      upward = n0.z.positive? ? n0 : vscale(n0, -1.0)
+      n   = ctx[:role] == :ceiling ? vscale(upward, -1.0) : upward
+      a1  = unit(vsub(u, vscale(upward, u % upward)))
       return { ok: false, why: '面幾何退化，無法建立座標系' } unless a1
-      a2  = unit(n * a1)
+      a2  = unit(upward * a1)
       return { ok: false, why: '面幾何退化，無法建立座標系' } unless a2
       o   = datum.project_to_plane(face.plane)
       { ok: true, kind: :floor, n: n, o: o, a1: a1, a2: a2,
@@ -962,41 +962,49 @@ module FaceTiles
     clist = CORNER_MODES.map { |_, lbl| lbl }
     blist = BOND_MODES.map { |_, _, lbl| lbl }
     hlist = HORIZONTAL_MODES.map(&:last)
-    d = @last || { mod_u: 600, mod_v: 600, grout: 3, tile_t: 10, base_t: 20,
+    d = @last || { mod_u: 600.0, mod_v: 600.0, grout: 3.0, tile_t: 10.0, base_t: 20.0,
                    mode: '對縫（縫交點落在放樣點）', bond: blist.first, corner: clist.first }
-    res = UI.inputbox(
-      ['磁磚模數 寬 (mm)', '磁磚模數 長 (mm)', '勾縫寬 (mm)',
-       '磁磚厚 (mm)', '打底厚 (mm)', '放樣點語意', '排列方式', '凸角（外角）收法', '水平面鋪貼方向'],
-      [d[:mod_u], d[:mod_v], d[:grout], d[:tile_t], d[:base_t], d[:mode],
-       d[:bond] || blist.first, d[:corner], d[:horizontal] || hlist.first],
-      ['', '', '', '', '', '對縫（縫交點落在放樣點）|對心（磚中心落在放樣點）',
-       blist.join('|'), clist.join('|'), hlist.join('|')],
-      StudioX4.title(TOOLNAME, VERSION, "已選 #{faces.length} 個面")
-    )
-    return unless res
-    if (problem = request.problem)
-      UI.messagebox(problem)
+    size_keys = %i[mod_u mod_v grout tile_t base_t]
+    fields = size_keys + %i[mode bond corner horizontal]
+    labels = ['磁磚模數 寬 (mm)', '磁磚模數 長 (mm)', '勾縫寬 (mm)', '磁磚厚 (mm)', '打底厚 (mm)',
+              '放樣點語意', '排列方式', '凸角（外角）收法', '水平面鋪貼方向']
+    lists = ['', '', '', '', '', '對縫（縫交點落在放樣點）|對心（磚中心落在放樣點）',
+             blist.join('|'), clist.join('|'), hlist.join('|')]
+    title = StudioX4.title(TOOLNAME, VERSION, "已選 #{faces.length} 個面")
+    loop do
+      if (problem = request.problem)
+        StudioX4.say_error(TOOLNAME, problem)
+        return
+      end
+      defaults = d.merge(horizontal: d[:horizontal] || hlist.first)
+      res = UI.inputbox(labels, defaults.values_at(*fields), lists, title)
+      return unless res
+      if (problem = request.problem)
+        StudioX4.say_error(TOOLNAME, problem)
+        return
+      end
+
+      d = fields.zip(res).to_h
+      bkey = (BOND_MODES.find { |_, _, label| label == d[:bond].to_s } || BOND_MODES.first).first
+      ckey = (CORNER_MODES.find { |_, label| label == d[:corner].to_s } || CORNER_MODES.first).first
+      hkey = (HORIZONTAL_MODES.find { |_, label| label == d[:horizontal].to_s } || HORIZONTAL_MODES.first).first
+      opts = d.merge(mode: d[:mode].to_s.start_with?('對心') ? :center : :joint,
+                     bond: bkey, corner: ckey, horizontal: hkey)
+      begin
+        normalized = sanitize(opts)
+      rescue GenerationError => error
+        StudioX4.say_error(TOOLNAME, error.message)
+        next
+      end
+      if normalized[:adjustments].any?
+        message = (normalized[:adjustments] + ['採用以上尺寸繼續放樣？', '按「取消」返回修改尺寸。']).join("\n")
+        next if UI.messagebox(message, MB_OKCANCEL) == IDCANCEL
+      end
+      size_keys.each { |key| opts[key] = d[key] = normalized.fetch(:"#{key}_mm") }
+      @last = d
+      model.select_tool(DatumTool.new(request, opts))
       return
     end
-    entered = { mod_u: res[0], mod_v: res[1], grout: res[2], tile_t: res[3],
-              base_t: res[4], mode: res[5], bond: res[6], corner: res[7], horizontal: res[8] }
-    bkey = (BOND_MODES.find { |_, _, lbl| lbl == res[6].to_s } || BOND_MODES.first).first
-    ckey = (CORNER_MODES.find { |_, lbl| lbl == res[7].to_s } || CORNER_MODES.first).first
-    hkey = (HORIZONTAL_MODES.find { |_, lbl| lbl == res[8].to_s } || HORIZONTAL_MODES.first).first
-    opts = entered.merge(mode: res[5].to_s.start_with?('對心') ? :center : :joint,
-                       bond: bkey, corner: ckey, horizontal: hkey)
-    normalized = sanitize(opts)
-    if normalized[:adjustments].any?
-      message = (normalized[:adjustments] + ['採用以上尺寸繼續放樣？']).join("\n")
-      return if UI.messagebox(message, MB_OKCANCEL) == IDCANCEL
-      [:mod_u, :mod_v, :grout, :tile_t, :base_t].each do |key|
-        opts[key] = entered[key] = normalized.fetch(:"#{key}_mm")
-      end
-    end
-    @last = entered
-    model.select_tool(DatumTool.new(request, opts))
-  rescue GenerationError => error
-    StudioX4.say_error(TOOLNAME, error.message)
   end
 
   unless file_loaded?(__FILE__)
