@@ -164,8 +164,34 @@ module FaceTiles
     [frames, slab + thickness, notes]
   end
 
+  # Only four distinct corners on local grid axes qualify for rectangular clipping.
+  def self.aligned_bounds(poly)
+    return unless poly.length == 4
+
+    left, right = poly.map(&:first).minmax
+    bottom, top = poly.map(&:last).minmax
+    tolerance = 1e-9
+    return if right - left < DEDUPE_TOL || top - bottom < DEDUPE_TOL
+    corners = poly.map do |s, t|
+      return unless (s - left).abs <= tolerance || (s - right).abs <= tolerance
+      return unless (t - bottom).abs <= tolerance || (t - top).abs <= tolerance
+      [(s - left).abs <= tolerance, (t - bottom).abs <= tolerance]
+    end
+    [left, bottom, right, top] if corners.uniq.length == 4
+  end
+
   def self.tile_polygons(face, frame, work)
     org, a1, a2 = frame.values_at(:o, :a1, :a2)
+    if frame[:adds].empty? && frame[:keeps].empty? && frame[:boxes].empty? && face.loops.length == 1
+      vertices = face.outer_loop.vertices
+      if vertices.length == 4
+        outline = vertices.map { |vertex| local(vertex.position, org, a1, a2) }
+        if aligned_bounds(outline)
+          work.record(:polygons)
+          return [outline]
+        end
+      end
+    end
     mesh = face.mesh
     work.record(:polygons, mesh.count_polygons)
     points = mesh.points.map { |p| local(p, org, a1, a2) }
@@ -207,6 +233,7 @@ module FaceTiles
     cells = {}
 
     tile_polygons(face, frame, work).each do |poly|
+      rectangle = aligned_bounds(poly)
       tmin, tmax = poly.map(&:last).minmax
       row0 = ((tmin - o2) / p2).floor
       row1 = ((tmax - o2) / p2).floor
@@ -217,11 +244,15 @@ module FaceTiles
         next if t1 <= tmin || t0 >= tmax
         # Use each polygon's bounds within the row, so a long diagonal strip
         # does not visit its entire rectangular bounding box.
-        band = clip_halfplane(poly, 0, 0, 1, t0)
-        next if band.length < 3
-        band = clip_halfplane(band, 0, 0, -1, -t1)
-        next if band.length < 3
-        smin, smax = band.map(&:first).minmax
+        if rectangle
+          smin, smax = rectangle[0], rectangle[2]
+        else
+          band = clip_halfplane(poly, 0, 0, 1, t0)
+          next if band.length < 3
+          band = clip_halfplane(band, 0, 0, -1, -t1)
+          next if band.length < 3
+          smin, smax = band.map(&:first).minmax
+        end
         shift = ((row * bond) % 1.0) * p1
         origin = o1 + shift
         col0 = ((smin - origin - DEDUPE_TOL) / p1).floor
@@ -231,8 +262,16 @@ module FaceTiles
           s1 = origin + (col + 1) * p1 - half
           next if s1 <= smin - DEDUPE_TOL || s0 >= smax + DEDUPE_TOL
           work.record(:clips)
-          piece = sh_clip(poly, s0, t0, s1, t1)
-          area = area2d(piece)
+          if rectangle
+            left, right = [s0, smin].max, [s1, smax].min
+            bottom, top = [t0, tmin].max, [t1, tmax].min
+            next if right - left < DEDUPE_TOL || top - bottom < DEDUPE_TOL
+            piece = [[left, bottom], [right, bottom], [right, top], [left, top]]
+            area = (right - left) * (top - bottom)
+          else
+            piece = sh_clip(poly, s0, t0, s1, t1)
+            area = area2d(piece)
+          end
           next if area < mm(0.05)**2
           key = [row, col]
           unless cells.key?(key)
