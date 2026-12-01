@@ -822,7 +822,12 @@ module FaceTiles
       end
     end
 
+    clipped = plan[:jobs].sum { |_, _, cells, _| cells.count { |cell| cell[:clipped] } }
+    layout_m2 = plan[:jobs].sum { |_, _, cells, _| cells.sum { |cell| cell[:area] } } * 0.0254**2
     stamp!(box, o)
+    box.set_attribute(STAMP_DICT, 'tile_count', plan[:tiles])
+    box.set_attribute(STAMP_DICT, 'cut_count', clipped)
+    box.set_attribute(STAMP_DICT, 'layout_m2', layout_m2)
     if StudioX4.respond_to?(:stamp_model!)
       StudioX4.stamp_model!(model, TOOLNAME, VERSION)
     else
@@ -832,7 +837,7 @@ module FaceTiles
     raise GenerationError, 'SketchUp 未能提交貼磚操作。' unless committed
 
     { ok: true, faces: plan[:jobs].length, skipped: plan[:skipped], tiles: plan[:tiles],
-      clipped: plan[:jobs].sum { |_, _, cells, _| cells.count { |cell| cell[:clipped] } },
+      clipped: clipped, layout_m2: layout_m2,
       fails: [], notes: plan[:notes], group: box, ffl: plan[:ffl], work: plan[:work],
       tile_size: [o[:mod_u_mm] - o[:grout_mm], o[:mod_v_mm] - o[:grout_mm]] }
   rescue StandardError => error
