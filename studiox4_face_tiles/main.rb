@@ -862,18 +862,21 @@ module FaceTiles
   end
 
   def self.sanitize(opts)
-    cl = lambda do |x, lo, hi|
-      number = x.to_f
-      raise GenerationError, '磁磚尺寸必須是有限的數值。' unless number.finite?
+    cl = lambda do |key, label, lo, hi|
+      raw = opts.fetch(key, 0)
+      number = Float(raw, exception: false)
+      unless number && number.finite?
+        raise GenerationError, "#{label}必須填寫以 mm 為單位的數值。"
+      end
 
       [[number, lo].max, hi].min
     end
-    mu = cl.call(opts[:mod_u], MIN_MOD_MM, MAX_MOD_MM)
-    mv = cl.call(opts[:mod_v], MIN_MOD_MM, MAX_MOD_MM)
+    mu = cl.call(:mod_u, '模數寬', MIN_MOD_MM, MAX_MOD_MM)
+    mv = cl.call(:mod_v, '模數長', MIN_MOD_MM, MAX_MOD_MM)
     # 勾縫 0 會讓相鄰磚共邊、在同一群組內互相焊接，行為不可預期 → 下限 0.5mm
-    g  = cl.call(opts[:grout], 0.5, [MAX_GROUT_MM, mu * 0.4, mv * 0.4].min)
-    tt = cl.call(opts[:tile_t], 1.0, MAX_T_MM)
-    bt = cl.call(opts[:base_t], 0.0, MAX_T_MM)
+    g  = cl.call(:grout, '勾縫寬', 0.5, [MAX_GROUT_MM, mu * 0.4, mv * 0.4].min)
+    tt = cl.call(:tile_t, '磁磚厚', 1.0, MAX_T_MM)
+    bt = cl.call(:base_t, '打底厚', 0.0, MAX_T_MM)
     cn = opts[:corner]
     cn = :butt unless CORNER_MODES.any? { |k, _| k == cn }
     bd = BOND_MODES.find { |k, _, _| k == opts[:bond] } || BOND_MODES.first
