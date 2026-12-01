@@ -871,7 +871,11 @@ module FaceTiles
     adjustments = []
     cl = lambda do |key, label, lo, hi|
       raw = opts.fetch(key, 0)
-      number = Float(raw, exception: false)
+      number = begin
+        Float(raw)
+      rescue ArgumentError, TypeError
+        nil
+      end
       unless number && number.finite?
         raise GenerationError, "#{label}必須填寫以 mm 為單位的數值。"
       end
