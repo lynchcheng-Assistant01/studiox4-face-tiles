@@ -162,8 +162,14 @@ module FaceTiles
       end
     end
 
-    def run(direction, _view)
+    def run(direction, view)
       return unless @active && @phase == :picking
+
+      if direction != :auto && Math.hypot(direction.x, direction.y) < 1e-9
+        Sketchup.status_text = '請再點一個水平方向不同的點，或按 Enter 採用最長邊。'
+        view.invalidate
+        return
+      end
 
       @phase = :queued
       Sketchup.status_text = '準備磁磚圖形…（Esc 取消）'
