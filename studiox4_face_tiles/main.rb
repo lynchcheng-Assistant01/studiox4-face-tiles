@@ -896,7 +896,7 @@ module FaceTiles
     pool = fl.empty? ? faces : fl
     best = nil; blen = -1
     pool.each do |f|
-      f.edges.each do |e|
+      f.outer_loop.edges.each do |e|
         work.record(:axes) if work
         d = e.end.position - e.start.position
         d = Geom::Vector3d.new(d.x, d.y, 0)
