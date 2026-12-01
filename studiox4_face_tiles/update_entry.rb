@@ -42,6 +42,90 @@ module StudioX4
     end
   end
 
+  module ModelingUpdatesV2
+    unless const_defined?(:Inventory, false)
+      module Inventory
+        TITLES = {
+          'face_tiles' => 'X4面磁磚分割系統',
+          'fillet' => 'X4圓角倒角系統',
+          'louvres' => 'X4格柵/百葉系統',
+          'tubes' => 'X4線轉管系統'
+        }.freeze
+
+        def self.read
+          loaded = StudioX4.modeling_update_versions
+          registry = registered_extensions
+          files = plugin_files
+          TITLES.each_with_object({}) do |(id, _name), result|
+            entries = registry && registry[id]
+            result[id] = local_state(id, loaded[id], entries, !registry.nil?, files)
+          end
+        end
+
+        def self.registered_extensions
+          groups = {}
+          Sketchup.extensions.each do |extension|
+            path = extension.extension_path if extension.respond_to?(:extension_path)
+            basename = File.basename(path.to_s.tr('\\', '/')).downcase
+            match = /\Astudiox4_(face_tiles|fillet|louvres|tubes)\.(?:rb|rbe|rbs)\z/.match(basename)
+            id = match ? match[1] : TITLES.key(extension.name)
+            (groups[id] ||= []) << extension if id
+          end
+          groups
+        rescue StandardError
+          nil
+        end
+
+        def self.plugin_files
+          directory = Sketchup.find_support_file('Plugins')
+          return unless directory && File.directory?(directory)
+
+          entries = Dir.entries(directory).each_with_object({}) { |name, list| list[name.downcase] = name }
+          TITLES.keys.each_with_object({}) do |id, files|
+            slug = "studiox4_#{id}"
+            if ['.rb', '.rbe', '.rbs'].any? { |suffix| entries.key?(slug + suffix) }
+              files[id] = true
+            elsif (folder = entries[slug])
+              contents = Dir.entries(File.join(directory, folder))
+              files[id] = contents.any? { |name| /\.(?:rb|rbe|rbs)\z/i.match?(name) }
+            end
+          end
+        rescue SystemCallError, IOError, EncodingError
+          nil
+        end
+
+        def self.local_state(id, running, entries, registry_ok, files)
+          if entries && entries.size > 1
+            return { presence: 'unknown', version: nil }
+          end
+          if entries && (entry = entries.first)
+            if entry.respond_to?(:load_on_start?) && !entry.load_on_start?
+              return { presence: 'disabled', version: entry.version }
+            end
+            if !running || (entry.respond_to?(:loaded?) && !entry.loaded?)
+              return { presence: 'unloaded', version: entry.version }
+            end
+          end
+          return { presence: 'loaded', version: running } if running
+
+          if files && files[id]
+            return { presence: 'unloaded', version: nil }
+          end
+          { presence: (registry_ok && files ? 'missing' : 'unknown'), version: nil }
+        rescue StandardError
+          { presence: 'unknown', version: nil }
+        end
+        private_class_method :registered_extensions, :plugin_files, :local_state
+      end
+    end
+  end
+
+  unless respond_to?(:modeling_update_inventory)
+    def self.modeling_update_inventory
+      StudioX4::ModelingUpdatesV2::Inventory.read
+    end
+  end
+
   unless respond_to?(:with_modeling_command)
     def self.with_modeling_command
       @modeling_command_depth = @modeling_command_depth.to_i + 1
@@ -71,8 +155,8 @@ end
 
 # Keep HTTP, JSON and the HTML panel out of SketchUp's startup path.
 directory = File.dirname(__FILE__)
-StudioX4.register_modeling_update_provider(1) do
+StudioX4.register_modeling_update_provider(2) do
   Sketchup.require(File.join(directory, 'update_service'))
   Sketchup.require(File.join(directory, 'update_panel'))
-  StudioX4::ModelingUpdatesV1::Panel.show
+  StudioX4::ModelingUpdatesV2::Panel.show
 end

@@ -17,3 +17,4 @@ GitHub 的下載檔名為 `studiox4-face-tiles-<發行標籤>.rbz`。下表列�
 | `v1.10.0` | `X4面磁磚分割系統_v1.10.0.rbz` | 外輪廓放樣、矩形加速、輸入回饋與淨面積紀錄 |
 | `v1.10.1` | `studiox4-face-tiles-v1.10.1.rbz` | 對心錯縫、天花格網方向及尺寸重試通過原生回歸 |
 | `v1.11.0` | `studiox4-face-tiles-v1.11.0.rbz` | 在 StudioX4 選單檢查更新、閱讀版本說明並安裝官方新版 |
+| `v1.12.0` | `studiox4-face-tiles-v1.12.0.rbz` | 更新中心列出四款，未安裝項目可由使用者逐款點選安裝 |

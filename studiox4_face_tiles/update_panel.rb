@@ -2,7 +2,7 @@
 require 'json'
 
 module StudioX4
-  module ModelingUpdatesV1
+  module ModelingUpdatesV2
     module Panel
       HTML = <<~'HTML'.freeze
         <!doctype html>
@@ -11,7 +11,7 @@ module StudioX4
           <meta charset="utf-8">
           <meta name="viewport" content="width=device-width, initial-scale=1">
           <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-          <title>StudioX4 外掛更新</title>
+          <title>StudioX4 外掛目錄</title>
           <style>
             :root {
               color-scheme: light dark;
@@ -71,11 +71,12 @@ module StudioX4
             .extension-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
             .identity { min-width: 0; }
             .versions { display: flex; flex-wrap: wrap; column-gap: 12px; margin-top: 2px; }
-            .versions, .phase, .release-notes { font-size: 13px; color: var(--muted); }
+            .versions, .phase, .description, .release-notes { font-size: 13px; color: var(--muted); }
             .versions span { overflow-wrap: anywhere; }
             .outcome { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
             .phase { white-space: nowrap; }
-            [data-phase="available"] .phase, [data-phase="installed"] .phase { color: var(--notice-text); }
+            [data-phase="available"] .phase, [data-phase="installable"] .phase,
+            [data-phase="installed"] .phase { color: var(--notice-text); }
             [data-phase="error"] .phase, [data-phase="error"] .row-message { color: var(--error); }
             button {
               flex: none;
@@ -94,7 +95,8 @@ module StudioX4
             .update:hover:not([aria-disabled="true"]) { background: var(--accent-hover); }
             button[aria-disabled="true"] { opacity: 0.58; cursor: default; }
             button:focus, summary:focus, h2:focus { outline: 2px solid var(--focus); outline-offset: 2px; }
-            .row-message { color: var(--muted); margin-top: 5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+            .description, .row-message { margin-top: 5px; overflow-wrap: anywhere; }
+            .row-message { color: var(--muted); white-space: pre-wrap; }
             details { margin-top: 7px; }
             summary { width: fit-content; color: var(--muted); cursor: pointer; font-size: 13px; border-radius: 2px; }
             .release-notes { margin-top: 5px; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -112,13 +114,13 @@ module StudioX4
         <body>
           <main class="page">
             <header>
-              <h1>外掛更新</h1>
+              <h1>外掛目錄</h1>
               <button type="button" id="check-updates" aria-disabled="true">檢查更新</button>
             </header>
             <p id="status" role="status" aria-atomic="true">正在載入外掛清單…</p>
             <p id="panel-error" class="error" role="alert" hidden></p>
-            <p id="restart-notice" class="notice" role="status" hidden>更新已安裝。請先儲存模型，再重開 SketchUp 以載入新版。</p>
-            <section id="updates" aria-label="已載入的 StudioX4 外掛" hidden></section>
+            <p id="restart-notice" class="notice" role="status" hidden>安裝已完成。請先儲存模型，再重開 SketchUp 以載入外掛。</p>
+            <section id="updates" aria-label="StudioX4 外掛目錄" hidden></section>
           </main>
           <script>
             (function () {
@@ -126,8 +128,18 @@ module StudioX4
 
               const phaseText = new Map([
                 ['idle', '尚未檢查'], ['checking', '檢查中'], ['current', '已是最新版'],
-                ['available', '可更新'], ['downloading', '下載中'], ['installing', '安裝中'],
+                ['installable', '可安裝'], ['available', '可更新'], ['downloading', '下載中'], ['installing', '安裝中'],
                 ['installed', '已安裝，待重開'], ['error', '未完成']
+              ]);
+              const presenceText = new Map([
+                ['loaded', '已載入'], ['missing', '未安裝'], ['disabled', '已停用'],
+                ['unloaded', '尚未載入'], ['unknown', '無法判讀']
+              ]);
+              const products = new Map([
+                ['face_tiles', ['X4 面磁磚分割', '為地板、牆面與天花放樣，生成磁磚與轉角收邊。']],
+                ['fillet', ['X4 圓角倒角', '為實體稜線製作圓角或倒角。']],
+                ['louvres', ['X4 格柵／百葉', '沿面與開口的輪廓生成可傾斜的格柵葉片。']],
+                ['tubes', ['X4 線轉管', '將路徑轉成指定截面的管件，處理轉角與分岔。']]
               ]);
               const rows = new Map();
               const list = document.getElementById('updates');
@@ -167,23 +179,24 @@ module StudioX4
                 enabled(checkButton, !busy);
                 list.setAttribute('aria-busy', busy ? 'true' : 'false');
                 rows.forEach(function (row) {
-                  enabled(row.update, !busy && row.article.dataset.phase === 'available');
+                  enabled(row.update, !busy && Boolean(row.update.dataset.intent));
                 });
               }
 
-              function request(action, product) {
+              function request(action, product, intent) {
                 if (locked()) return;
                 pending = action;
                 setError('');
                 controls();
-                text(status, product ? '正在處理更新…' : '正在檢查更新…');
+                if (product) text(status, intent === 'install' ? '正在處理安裝…' : '正在處理更新…');
+                else text(status, '正在檢查外掛版本…');
                 try {
-                  if (product) window.sketchup[action](product);
+                  if (product) window.sketchup[action](product, intent);
                   else window.sketchup[action]();
                 } catch (_error) {
                   pending = null;
                   controls();
-                  text(status, '更新操作未完成。');
+                  text(status, '外掛操作未完成。');
                   setError('無法連線至 SketchUp。請關閉此視窗後重開。');
                 }
               }
@@ -194,30 +207,38 @@ module StudioX4
                 const head = element('div', 'extension-head');
                 const identity = element('div', 'identity');
                 const name = element('h2');
+                name.id = 'title-' + id;
                 name.tabIndex = -1;
+                article.setAttribute('aria-labelledby', name.id);
                 const versions = element('div', 'versions');
                 const installed = element('span');
+                installed.id = 'presence-' + id;
                 const latest = element('span');
                 versions.append(installed, latest);
                 identity.append(name, versions);
 
                 const outcome = element('div', 'outcome');
                 const phase = element('span', 'phase');
-                const update = element('button', 'update', '立即更新');
+                const update = element('button', 'update');
                 update.type = 'button';
                 update.dataset.product = id;
+                update.setAttribute('aria-describedby', installed.id);
                 update.addEventListener('click', function () {
-                  if (update.getAttribute('aria-disabled') !== 'true' && !update.hidden) request('install_update', id);
+                  const intent = update.dataset.intent;
+                  if (intent && update.getAttribute('aria-disabled') !== 'true' && !update.hidden) {
+                    request('install_update', id, intent);
+                  }
                 });
                 outcome.append(phase, update);
                 head.append(identity, outcome);
 
+                const description = element('p', 'description');
                 const message = element('p', 'row-message');
                 const details = element('details');
                 const notes = element('div', 'release-notes');
                 details.append(element('summary', '', '發行說明'), notes);
-                article.append(head, message, details);
-                return { article, name, installed, latest, phase, update, message, details, notes };
+                article.append(head, description, message, details);
+                return { article, name, installed, latest, phase, update, description, message, details, notes };
               }
 
               function version(value) {
@@ -225,27 +246,49 @@ module StudioX4
                 return present && (/^v/i.test(present) ? present : 'v' + present);
               }
 
-              function updateRow(view, row) {
+              function updateRow(view, row, product) {
                 const phase = phaseText.has(row.phase) ? row.phase : 'idle';
-                const name = String(row.name || row.id);
+                const presence = presenceText.has(row.presence) ? row.presence : 'unknown';
+                const name = String(row.name || product[0]);
+                const current = version(row.installed);
                 const latest = version(row.version);
-                const inProgress = phase === 'downloading' || phase === 'installing';
+                const installed = phase === 'installed';
+                const canAct = presence === 'loaded' || presence === 'missing';
+                const inProgress = canAct && (phase === 'downloading' || phase === 'installing');
+                let intent = '';
+                if (presence === 'missing' && phase === 'installable') intent = 'install';
+                if (presence === 'loaded' && phase === 'available') intent = 'update';
                 view.article.dataset.phase = phase;
+                view.article.dataset.presence = presence;
                 text(view.name, name);
-                text(view.installed, '已載入 ' + version(row.installed));
-                text(view.latest, latest ? '新版 ' + latest : '');
-                view.latest.hidden = !latest || phase === 'current' || phase === 'idle';
+                const installedOnly = installed && presence !== 'loaded';
+                const baseLabel = installedOnly ? '已安裝' : presenceText.get(presence);
+                const baseVersion = installedOnly ? (latest || current) : current;
+                text(view.installed, baseLabel + (baseVersion ? ' ' + baseVersion : ''));
+                const nextLabel = installed ? '已安裝' : (presence === 'missing' ? '版本' : '新版');
+                text(view.latest, latest ? nextLabel + ' ' + latest : '');
+                view.latest.hidden = !latest || installedOnly || (installed && current === latest) ||
+                                     (!installed && (!canAct || phase === 'current' || phase === 'idle'));
                 text(view.phase, phaseText.get(phase));
-                view.update.hidden = phase !== 'available' && !inProgress;
-                text(view.update, inProgress ? phaseText.get(phase) + '…' : '立即更新');
-                view.update.setAttribute('aria-label', (inProgress ? phaseText.get(phase) : '立即更新') + ' ' + name);
+                view.phase.hidden = !installed && phase !== 'error' &&
+                                    (!canAct || (phase === 'installable' || phase === 'available') && !intent);
+                view.update.hidden = !intent && !inProgress;
+                if (intent) view.update.dataset.intent = intent;
+                else delete view.update.dataset.intent;
+                const label = inProgress ? phaseText.get(phase) + '…' : (intent === 'install' ? '安裝' : '立即更新');
+                text(view.update, label);
+                view.update.setAttribute('aria-label', label + ' ' + name);
+                text(view.description, product[1]);
+                view.description.hidden = presence !== 'missing' || installed;
                 const message = String(row.message || '').trim();
                 text(view.message, message);
-                const repeatsVersion = phase === 'available' && message === '可更新至 ' + latest + '。';
-                view.message.hidden = !message || phase === 'current' || phase === 'installed' || repeatsVersion;
+                const repeatsVersion = (phase === 'available' && message === '可更新至 ' + latest + '。') ||
+                                       (phase === 'installable' && message === '可安裝 ' + latest + '。');
+                view.message.hidden = !message || phase === 'current' || installed || repeatsVersion;
                 const notes = String(row.notes || '').trim();
                 text(view.notes, notes);
-                view.details.hidden = !notes || (phase !== 'available' && phase !== 'installed' && !inProgress);
+                view.details.hidden = !notes || (!intent && !installed && !inProgress);
+                return intent;
               }
 
               function restoreFocus(focused, rowId) {
@@ -261,46 +304,53 @@ module StudioX4
               function render(data) {
                 const focused = document.activeElement;
                 const focusedRow = focused && focused.closest('[data-product-row]');
-                const seen = new Set();
-                let index = 0;
-                let available = 0;
+                const found = new Map();
+                let installable = 0;
+                let updatable = 0;
                 let hasError = false;
                 let installed = false;
 
                 data.rows.forEach(function (row) {
-                  if (!row || row.id == null || row.installed == null || row.installed === '') return;
+                  if (!row || row.id == null) return;
                   const id = String(row.id);
-                  if (seen.has(id)) return;
-                  seen.add(id);
-                  if (!rows.has(id)) rows.set(id, makeRow(id));
-                  const view = rows.get(id);
-                  updateRow(view, row);
-                  if (list.children[index] !== view.article) list.insertBefore(view.article, list.children[index] || null);
-                  index += 1;
-                  available += row.phase === 'available' ? 1 : 0;
+                  if (products.has(id) && !found.has(id)) found.set(id, row);
+                });
+                products.forEach(function (product, id) {
+                  let view = rows.get(id);
+                  if (!view) {
+                    view = makeRow(id);
+                    rows.set(id, view);
+                    list.append(view.article);
+                  }
+                  const row = found.get(id) || {};
+                  const choice = updateRow(view, row, product);
+                  if (choice === 'install') installable += 1;
+                  if (choice === 'update') updatable += 1;
                   hasError = hasError || row.phase === 'error';
                   installed = installed || row.phase === 'installed';
                 });
-                rows.forEach(function (view, id) {
-                  if (seen.has(id)) return;
-                  view.article.remove();
-                  rows.delete(id);
-                });
-                list.hidden = seen.size === 0;
-                restart.hidden = !(installed || data.restart_required);
+                list.hidden = false;
+                const restartRequired = installed || data.restart_required;
+                restart.hidden = !restartRequired;
                 setError(String(data.panel_error || ''));
                 controls();
 
+                const actions = [];
+                if (installable) actions.push(installable + ' 款可安裝');
+                if (updatable) actions.push(updatable + ' 款可更新');
                 let message = '按「檢查更新」查看可用版本。';
-                if (data.checking) message = '正在檢查更新…';
-                else if (data.installing) message = '正在處理更新…';
-                else if (data.panel_error) message = '更新操作未完成。';
-                else if (!seen.size) message = '目前沒有已載入的 StudioX4 建模外掛。';
-                else if (available) message = '有 ' + available + ' 款外掛可更新。';
-                else if (hasError) message = '部分操作未完成，可再檢查更新。';
-                else if (installed || data.restart_required) message = '已安裝更新。';
-                else if (Array.from(rows.values()).every(function (row) { return row.article.dataset.phase === 'current'; }))
-                  message = '已載入的外掛皆為最新版。';
+                if (data.checking) message = '正在檢查外掛版本…';
+                else if (data.installing) message = '正在處理安裝…';
+                else if (data.panel_error) message = '外掛操作未完成。';
+                else if (actions.length || restartRequired || hasError) {
+                  const summary = [];
+                  if (actions.length) summary.push(actions.join('，') + '。');
+                  if (restartRequired) summary.push('已安裝，待重開。');
+                  if (hasError) summary.push('部分操作未完成，可再檢查更新。');
+                  message = summary.join('');
+                } else if (Array.from(rows.values()).every(function (row) {
+                  return row.article.dataset.phase === 'current' && row.article.dataset.presence === 'loaded';
+                })) message = '已載入的外掛皆為最新版。';
                 text(status, message);
                 restoreFocus(focused, focusedRow && focusedRow.dataset.productRow);
               }
@@ -351,10 +401,10 @@ module StudioX4
             return @dialog
           end
 
-          dialog = UI::HtmlDialog.new(dialog_title: 'StudioX4 外掛更新',
+          dialog = UI::HtmlDialog.new(dialog_title: 'StudioX4 外掛目錄',
                                       preferences_key: 'StudioX4.ModelingUpdates.v1',
                                       style: UI::HtmlDialog::STYLE_DIALOG,
-                                      width: 610, height: 480, min_width: 365, min_height: 310,
+                                      width: 610, height: 520, min_width: 365, min_height: 310,
                                       resizable: true, scrollable: true)
           @dialog = dialog
           dialog.set_html(HTML)
@@ -362,8 +412,11 @@ module StudioX4
           dialog.add_action_callback('check_updates') do |_context|
             perform(dialog, '無法檢查更新') { service.check }
           end
-          dialog.add_action_callback('install_update') do |_context, id|
-            perform(dialog, '無法安裝更新') { service.install(id) } if id.is_a?(String) && !id.empty?
+          dialog.add_action_callback('install_update') do |_context, id, intent|
+            next unless id.is_a?(String) && !id.empty? && %w[install update].include?(intent)
+
+            failure = intent == 'install' ? '無法安裝外掛' : '無法更新外掛'
+            perform(dialog, failure) { service.install(id, intent) }
           end
           dialog.set_on_closed do
             if @dialog.equal?(dialog)
@@ -378,7 +431,7 @@ module StudioX4
         private
 
         def service
-          @service ||= Service.new(installed: -> { StudioX4.modeling_update_versions },
+          @service ||= Service.new(inventory: -> { StudioX4.modeling_update_inventory },
                                    busy: -> { StudioX4.modeling_update_busy? },
                                    publish: ->(state = nil) { publish(state) })
         end

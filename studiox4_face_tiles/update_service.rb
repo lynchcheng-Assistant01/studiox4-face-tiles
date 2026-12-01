@@ -7,7 +7,7 @@ require 'tmpdir'
 require 'uri'
 
 module StudioX4
-  module ModelingUpdatesV1
+  module ModelingUpdatesV2
     unless const_defined?(:Service, false)
       class UpdateError < StandardError; end
 
@@ -150,31 +150,44 @@ module StudioX4
           'louvres' => 'X4格柵/百葉系統',
           'tubes' => 'X4線轉管系統'
         }.freeze
-        BUSY_MESSAGE = '目前有建模工作正在執行，完成後可再按更新。'
+        PRESENCES = %w[loaded missing disabled unloaded unknown].freeze
+        OFFER_PHASE = { 'install' => 'installable', 'update' => 'available' }.freeze
+        PRESENCE_MESSAGES = {
+          'missing' => '尚未安裝。檢查正式發行後可單獨安裝。',
+          'disabled' => '已停用，將保留停用設定。啟用並載入後才可更新。',
+          'unloaded' => '已安裝但未載入。請重新開啟 SketchUp 或在擴充功能管理員檢查。',
+          'unknown' => '無法確認本機安裝狀態。請在擴充功能管理員檢查。'
+        }.freeze
+        BUSY_MESSAGE = '目前有建模工作正在執行，完成後可再安裝或更新。'
         INSTALLED_INVALID = '讀不到有效的已載入版本。'
+        INVENTORY_CHANGED = '本機安裝狀態已變更，請重新檢查正式發行。'
 
-        def initialize(installed:, busy:, publish:)
-          @installed = installed
+        def initialize(inventory:, busy:, publish:)
+          @inventory = inventory
           @busy = busy
           @publish = publish
           @http = GithubHttp.new
-          @rows = {}
+          @rows = TITLES.each_with_object({}) do |(id, name), rows|
+            rows[id] = { id: id, name: name, presence: 'unknown', installed: nil, version: nil,
+                         phase: 'idle', message: PRESENCE_MESSAGES.fetch('unknown'), notes: nil }
+          end
           @checks = {}
           @releases = {}
           @install_job = nil
         end
 
         def state
-          refresh_loaded
-          rows = TITLES.keys.map { |id| @rows[id] }.compact.map do |row|
+          refresh_inventory
+          rows = @rows.values.map do |row|
             row.transform_values { |value| value.is_a?(String) ? value.dup : value }
           end
           { rows: rows, checking: !@checks.empty?, installing: !@install_job.nil? }
         end
 
         def check
-          return false unless @checks.empty? && !@install_job && refresh_loaded
+          return false unless @checks.empty? && !@install_job
 
+          refresh_inventory
           ids = @rows.keys.select { |id| eligible_for_check?(id) }
           repositories = ids.map { |id| repository(id) }.uniq
           if repositories.empty?
@@ -202,23 +215,32 @@ module StudioX4
           true
         end
 
-        def install(id)
-          return false unless (id.is_a?(String) || id.is_a?(Symbol)) && @checks.empty? && !@install_job && refresh_loaded
+        def install(id, intent = 'update')
+          return false unless (id.is_a?(String) || id.is_a?(Symbol)) && OFFER_PHASE.key?(intent) &&
+                              @checks.empty? && !@install_job
 
+          refresh_inventory
           id = id.to_s
           row = @rows[id]
           release = @releases[id]
-          return false unless row && row[:phase] == 'available' && release
+          phase = OFFER_PHASE.fetch(intent)
+          return false unless row && row[:phase] == phase && release && release[:intent] == intent
           if busy?
-            status(id, 'available', BUSY_MESSAGE, release)
+            status(id, phase, BUSY_MESSAGE, release)
             publish
             return false
           end
 
-          job = { id: id, release: release, waiting: true }
+          job = { id: id, release: release, waiting: true, inventory_changed: false }
           @install_job = job
           status(id, 'downloading', '正在下載並核對安裝包…', release)
           publish
+          unless ready_to_install?(job)
+            @install_job = nil
+            publish
+            return false
+          end
+
           begin
             fetch(release[:url], release[:size], :asset) { |body, error| complete_download(job, body, error) }
           rescue StandardError, ScriptError
@@ -237,52 +259,79 @@ module StudioX4
           value.split('.').map(&:to_i) if value.is_a?(String) && VERSION_MATCH.match?(value)
         end
 
-        def refresh_loaded
-          versions = @installed.call
-          return false unless versions.is_a?(Hash)
+        def inventory_records
+          records = @inventory.call
+          records.is_a?(Hash) ? records : {}
+        rescue StandardError, ScriptError
+          {}
+        end
 
-          TITLES.each do |id, name|
-            version = versions.fetch(id) { versions[id.to_sym] }
-            row = @rows[id]
-            if version.nil?
-              # A successfully installed row remains visible until restart.
-              unless row && row[:phase] == 'installed'
-                @rows.delete(id)
-                @releases.delete(id)
-              end
-              next
-            end
+        def inventory_state(records, id)
+          record = records.fetch(id, nil)
+          return ['unknown', nil] unless record.is_a?(Hash)
+          if [:presence, :version].any? do |key|
+            record.key?(key) && record.key?(key.to_s) && record.fetch(key) != record.fetch(key.to_s)
+          end
+            return ['unknown', nil]
+          end
 
-            value = version.is_a?(String) ? version.dup : nil
-            next if row && row[:installed] == value
-            if row && (row[:phase] == 'installed' || (@install_job && @install_job[:id] == id))
-              row[:installed] = value
+          reported = record.fetch(:presence) { record.fetch('presence', nil) }
+          raw_version = record.fetch(:version) { record.fetch('version', nil) }
+          presence = PRESENCES.find { |value| value == reported } if reported.is_a?(String)
+          presence ||= 'unknown'
+          # Absence must be explicit and cannot accompany evidence of a version.
+          presence = 'unknown' if presence == 'missing' && !raw_version.nil?
+          version = raw_version.dup.force_encoding(Encoding::UTF_8).scrub if raw_version.is_a?(String)
+          [presence, version]
+        rescue StandardError, ScriptError
+          ['unknown', nil]
+        end
+
+        def local_state(row)
+          row.values_at(:presence, :installed)
+        end
+
+        def refresh_inventory
+          records = inventory_records
+          @rows.each do |id, row|
+            presence, version = inventory_state(records, id)
+            next if local_state(row) == [presence, version]
+
+            row[:presence] = presence
+            row[:installed] = version
+            # The installer can load an extension immediately. Its row still
+            # stays pending until this service is recreated after restarting.
+            next if row[:phase] == 'installed'
+            if @install_job && @install_job[:id] == id
+              @install_job[:inventory_changed] = true
               next
             end
 
             @releases.delete(id)
-            @rows[id] = { id: id, name: name, installed: value, version: nil,
-                          phase: 'idle', message: nil, notes: nil }
-            if !version_parts(value)
-              status(id, 'error', INSTALLED_INVALID)
-            elsif @checks.key?(repository(id))
-              status(id, 'checking', '正在檢查 GitHub 正式版本…')
-            end
+            reset_local_phase(id, row)
           end
-          true
-        rescue StandardError
-          false
+        end
+
+        def reset_local_phase(id, row)
+          if row[:presence] == 'loaded' && !version_parts(row[:installed])
+            status(id, 'error', INSTALLED_INVALID)
+          elsif @checks.key?(repository(id)) && eligible_for_check?(id)
+            status(id, 'checking', '正在檢查 GitHub 正式版本…')
+          else
+            status(id, 'idle', PRESENCE_MESSAGES[row[:presence]])
+          end
         end
 
         def eligible_for_check?(id)
           row = @rows.fetch(id)
-          row[:phase] != 'installed' && version_parts(row[:installed])
+          row[:phase] != 'installed' &&
+            (row[:presence] == 'missing' || (row[:presence] == 'loaded' && version_parts(row[:installed])))
         end
 
         def complete_check(repo, token, body, error)
           return unless @checks[repo].equal?(token)
 
-          refresh_loaded
+          refresh_inventory
           @checks.delete(repo)
           ids = @rows.keys.select { |id| repository(id) == repo && eligible_for_check?(id) }
           begin
@@ -324,13 +373,20 @@ module StudioX4
 
         def update_offer(id, repo, item)
           release = select_asset(id, repo, item)
-          installed = @rows.fetch(id)[:installed]
-          if newer?(release[:version], installed)
-            @releases[id] = release
-            status(id, 'available', "可更新至 v#{release[:version]}。", release)
-          else
-            @releases.delete(id)
-            status(id, 'current', "目前使用 v#{installed}，沒有較新的正式版本。", release)
+          row = @rows.fetch(id)
+          installed = row[:installed]
+          case row[:presence]
+          when 'missing'
+            @releases[id] = release.merge(intent: 'install', from: local_state(row))
+            status(id, 'installable', "可安裝 v#{release[:version]}。", release)
+          when 'loaded'
+            if newer?(release[:version], installed)
+              @releases[id] = release.merge(intent: 'update', from: local_state(row))
+              status(id, 'available', "可更新至 v#{release[:version]}。", release)
+            else
+              @releases.delete(id)
+              status(id, 'current', "目前使用 v#{installed}，沒有較新的正式版本。", release)
+            end
           end
         rescue UpdateError => error
           @releases.delete(id)
@@ -384,16 +440,16 @@ module StudioX4
                    Digest::SHA256.hexdigest(bytes) == release[:digest]
               raise UpdateError, '下載檔案未通過大小與 SHA-256 核對，請重新檢查更新。'
             end
-            return unless ready_to_install?(id, release)
+            return unless ready_to_install?(job)
 
             status(id, 'installing', '正在安裝新版…', release)
             publish
-            return unless ready_to_install?(id, release)
+            return unless ready_to_install?(job)
 
             Dir.mktmpdir('studiox4-modeling-update-') do |directory|
               path = File.join(directory, release[:name])
               File.binwrite(path, bytes)
-              return unless ready_to_install?(id, release)
+              return unless ready_to_install?(job)
               raise UpdateError, 'SketchUp 安裝失敗，請重新檢查更新。' unless install_archive(path)
             end
             @releases.delete(id)
@@ -415,21 +471,25 @@ module StudioX4
           end
         end
 
-        def ready_to_install?(id, release)
-          valid_registry = refresh_loaded
-          row = @rows[id]
-          unless valid_registry && row && version_parts(row[:installed])
+        def ready_to_install?(job)
+          refresh_inventory
+          id = job.fetch(:id)
+          release = job.fetch(:release)
+          row = @rows.fetch(id)
+          if job[:inventory_changed] || local_state(row) != release[:from]
             @releases.delete(id)
-            status(id, 'error', INSTALLED_INVALID, release)
-            return false
-          end
-          unless newer?(release[:version], row[:installed])
-            @releases.delete(id)
-            status(id, 'current', "目前使用 v#{row[:installed]}，沒有較新的正式版本。", release)
+            if release[:intent] == 'update' && row[:presence] == 'loaded' &&
+               version_parts(row[:installed]) && !newer?(release[:version], row[:installed])
+              status(id, 'current', "目前使用 v#{row[:installed]}，沒有較新的正式版本。", release)
+            elsif eligible_for_check?(id)
+              status(id, 'error', INVENTORY_CHANGED)
+            else
+              reset_local_phase(id, row)
+            end
             return false
           end
           if busy?
-            status(id, 'available', BUSY_MESSAGE, release)
+            status(id, OFFER_PHASE.fetch(release[:intent]), BUSY_MESSAGE, release)
             return false
           end
 
