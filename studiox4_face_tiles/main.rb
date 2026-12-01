@@ -927,17 +927,23 @@ module FaceTiles
       sel.clear
       sel.add(sk)
     end
+    UI.messagebox(completion_text(r))
+  end
+
+  def self.completion_text(r)
     msg = "完成\n\n" \
           "貼磚面數：#{r[:faces]}\n" \
-          "磁磚 #{r[:tiles]} 片（整磚 #{r[:tile_size][0].round(1)}×#{r[:tile_size][1].round(1)} mm，其中裁切 #{r[:clipped]} 片）\n" \
-          "磁磚**沒有上材質**，請自行貼圖（選整個磚層直接刷即可）\n" \
+          "磁磚 #{r[:tiles]} 片（整磚 #{r[:tiles] - r[:clipped]} 片，裁切 #{r[:clipped]} 片）\n" \
+          "整磚尺寸 #{r[:tile_size][0].round(1)}×#{r[:tile_size][1].round(1)} mm\n" \
+          "放樣淨面積 #{format('%.3f', r[:layout_m2])} m²（扣磚縫）\n" \
+          "選取整個磁磚群組即可套用材質。\n" \
           "最低完成面基準 Z = #{to_mm(r[:ffl]).round(1)} mm"
     r[:notes].to_a.each { |t| msg += "\nⓘ #{t}\n" }
     unless r[:skipped].empty?
       msg += "\n\n有 #{r[:skipped].length} 個面未貼磚，已選取供檢查。\n"
       r[:skipped].first(12).each { |a| msg += "　・第 #{a[0]} 個面　#{a[1]}\n" }
     end
-    UI.messagebox(msg)
+    msg
   end
 
   # ============================ 選單 ============================
