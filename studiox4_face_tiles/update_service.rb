@@ -7,7 +7,7 @@ require 'tmpdir'
 require 'uri'
 
 module StudioX4
-  module ExtensionCatalogV3
+  module ExtensionCatalogV4
     unless const_defined?(:Service, false)
       NUM = '(?:0|[1-9][0-9]*)'
       SEMVER = "#{NUM}\\.#{NUM}\\.#{NUM}"
@@ -141,7 +141,7 @@ module StudioX4
             declared = bytes.scan(BEZIER_VERSION)
             version = declared.first.last if declared.length == 1
           end
-          version if ExtensionCatalogV3.version_parts(id, version)
+          version if ExtensionCatalogV4.version_parts(id, version)
         rescue SystemCallError, IOError
           nil
         end
@@ -174,13 +174,13 @@ module StudioX4
 
         def self.newest_version(id, registered, disk_version)
           return registered unless disk_version
-          return disk_version unless ExtensionCatalogV3.version_parts(id, registered)
+          return disk_version unless ExtensionCatalogV4.version_parts(id, registered)
 
-          ExtensionCatalogV3.newer?(id, disk_version, registered) ? disk_version : registered
+          ExtensionCatalogV4.newer?(id, disk_version, registered) ? disk_version : registered
         end
 
         def self.loaded_state(id, running, installed)
-          if ExtensionCatalogV3.newer?(id, installed, running)
+          if ExtensionCatalogV4.newer?(id, installed, running)
             return { presence: 'unloaded', version: installed }
           end
 
@@ -195,7 +195,7 @@ module StudioX4
       # Keep the native request alive until the callback or deadline. SketchUp
       # owns TLS and the OS proxy configuration. Validate every exposed redirect.
       class GithubHttp
-        API_HOSTS = %w[api.github.com].freeze
+        CATALOG_URL = 'https://raw.githubusercontent.com/lynchcheng-Assistant01/studiox4-sketchup-tools/main/catalog/releases.json'
         ASSET_HOSTS = %w[github.com release-assets.githubusercontent.com objects.githubusercontent.com].freeze
         REDIRECT_CODES = [301, 302, 303, 307, 308].freeze
         MAX_REDIRECTS = 4
@@ -228,8 +228,8 @@ module StudioX4
 
         def trusted_uri(value, kind)
           uri = URI.parse(value)
-          hosts = kind == :release ? API_HOSTS : ASSET_HOSTS
-          if uri.is_a?(URI::HTTPS) && hosts.include?(uri.host&.downcase) &&
+          return uri if kind == :catalog && uri.to_s == CATALOG_URL
+          if kind == :asset && uri.is_a?(URI::HTTPS) && ASSET_HOSTS.include?(uri.host&.downcase) &&
              uri.port == 443 && !uri.userinfo && !uri.fragment
             return uri
           end
@@ -249,7 +249,7 @@ module StudioX4
           flight[:request] = request
           request.headers = { 'User-Agent' => 'StudioX4-Modeling-Updater',
                               'Cache-Control' => 'no-cache',
-                              'Accept' => flight[:kind] == :release ? 'application/vnd.github+json' : 'application/octet-stream' }
+                              'Accept' => flight[:kind] == :catalog ? 'application/json, text/plain' : 'application/octet-stream' }
           started = request.start do |_native_request, response|
             next unless @flights.key?(flight[:token]) && flight[:request].equal?(request)
 
@@ -319,6 +319,7 @@ module StudioX4
         TILES_REPO = "#{OWNER}/studiox4-face-tiles"
         FAMILY_REPO = "#{OWNER}/studiox4-sketchup-tools"
         RENDERER_REPO = "#{OWNER}/studiox4-render-downloads"
+        REPOSITORIES = [TILES_REPO, FAMILY_REPO, RENDERER_REPO].freeze
         RENDERER_ASSET_MATCH = /\AStudioX4-OpenAI-Render-(#{RENDERER_VERSION})-mac-windows\.rbz\z/
         FAMILY_TAG_MATCH = /\Av([0-9]{4})\.([1-9][0-9]?)\.([1-9][0-9]?)(?:\.#{NUM})?\z/
         DIGEST_MATCH = /\Asha256:([a-f0-9]{64})\z/
@@ -333,8 +334,21 @@ module StudioX4
           'unknown' => '無法確認本機安裝狀態。請在擴充功能管理員檢查。'
         }.freeze
         BUSY_MESSAGE = '目前有建模或渲染工作正在執行，完成後可再安裝或更新。'
+        CHECKING_MESSAGE = '正在檢查 X4 外掛的正式版本…'
+        CATALOG_FORMAT_ERROR = 'X4 外掛發行目錄的格式無效，請重新檢查。'
+        CATALOG_READ_ERROR = '無法讀取 X4 外掛發行目錄，請重新檢查。'
         INSTALLED_INVALID = '讀不到有效的已載入版本。'
         INVENTORY_CHANGED = '本機安裝狀態已變更，請重新檢查正式發行。'
+
+        # Older Ruby JSON parsers silently replace earlier values for duplicate keys.
+        class CatalogObject < Hash
+          def []=(key, value)
+            raise UpdateError, CATALOG_FORMAT_ERROR if key?(key)
+
+            super
+          end
+        end
+        private_constant :CatalogObject
 
         def initialize(inventory:, busy:, publish:)
           @inventory = inventory
@@ -345,7 +359,7 @@ module StudioX4
             rows[id] = { id: id, name: product.fetch(:name), presence: 'unknown', installed: nil, version: nil,
                          phase: 'idle', message: PRESENCE_MESSAGES.fetch('unknown'), notes: nil }
           end
-          @checks = {}
+          @check = nil
           @releases = {}
           @install_job = nil
         end
@@ -355,7 +369,7 @@ module StudioX4
           rows = @rows.values.map do |row|
             row.transform_values { |value| value.is_a?(String) ? value.dup : value }
           end
-          { rows: rows, checking: !@checks.empty?, installing: !@install_job.nil? }
+          { rows: rows, checking: !@check.nil?, installing: !@install_job.nil? }
         end
 
         def install_locked?(id)
@@ -363,39 +377,32 @@ module StudioX4
         end
 
         def check
-          return false unless @checks.empty? && !@install_job
+          return false if @check || @install_job
 
           refresh_inventory
           ids = @rows.keys.select { |id| eligible_for_check?(id) }
-          repositories = ids.map { |id| repository(id) }.uniq
-          if repositories.empty?
+          if ids.empty?
             publish
             return false
           end
 
-          # Reserve every repository before notifying the window or starting
-          # requests, including hosts whose callbacks run immediately.
-          repositories.each { |repo| @checks[repo] = Object.new }
+          token = @check = Object.new
           ids.each do |id|
             @releases.delete(id)
-            status(id, 'checking', '正在檢查 GitHub 正式版本…')
+            status(id, 'checking', CHECKING_MESSAGE)
           end
           publish
-          repositories.each do |repo|
-            token = @checks.fetch(repo)
-            url = "https://api.github.com/repos/#{repo}/releases/latest"
-            begin
-              fetch(url, META_LIMIT, :release) { |body, error| complete_check(repo, token, body, error) }
-            rescue StandardError, ScriptError
-              complete_check(repo, token, nil, GithubHttp::CONNECTION_ERROR)
-            end
+          begin
+            fetch(GithubHttp::CATALOG_URL, META_LIMIT, :catalog) { |body, error| complete_check(token, body, error) }
+          rescue StandardError, ScriptError
+            complete_check(token, nil, GithubHttp::CONNECTION_ERROR)
           end
           true
         end
 
         def install(id, intent = 'update')
           return false unless (id.is_a?(String) || id.is_a?(Symbol)) && OFFER_PHASE.key?(intent) &&
-                              @checks.empty? && !@install_job
+                              !@check && !@install_job
 
           refresh_inventory
           id = id.to_s
@@ -490,10 +497,10 @@ module StudioX4
         end
 
         def reset_local_phase(id, row)
-          if row[:presence] == 'loaded' && !ExtensionCatalogV3.version_parts(id, row[:installed])
+          if row[:presence] == 'loaded' && !ExtensionCatalogV4.version_parts(id, row[:installed])
             status(id, 'error', INSTALLED_INVALID)
-          elsif @checks.key?(repository(id)) && eligible_for_check?(id)
-            status(id, 'checking', '正在檢查 GitHub 正式版本…')
+          elsif @check && eligible_for_check?(id)
+            status(id, 'checking', CHECKING_MESSAGE)
           else
             status(id, 'idle', PRESENCE_MESSAGES[row[:presence]])
           end
@@ -502,35 +509,56 @@ module StudioX4
         def eligible_for_check?(id)
           row = @rows.fetch(id)
           row[:phase] != 'installed' &&
-            (row[:presence] == 'missing' || (row[:presence] == 'loaded' && ExtensionCatalogV3.version_parts(id, row[:installed])))
+            (row[:presence] == 'missing' || (row[:presence] == 'loaded' && ExtensionCatalogV4.version_parts(id, row[:installed])))
         end
 
-        def complete_check(repo, token, body, error)
-          return unless @checks[repo].equal?(token)
+        def complete_check(token, body, error)
+          return unless @check.equal?(token)
 
           refresh_inventory
-          @checks.delete(repo)
-          ids = @rows.keys.select { |id| repository(id) == repo && eligible_for_check?(id) }
+          @check = nil
+          ids = @rows.keys.select { |id| eligible_for_check?(id) }
           begin
             raise UpdateError, error if error
 
-            release = parse_release(repo, body)
-            ids.each { |id| update_offer(id, repo, release) }
+            releases = parse_catalog(body)
+            ids.group_by { |id| repository(id) }.each do |repo, products|
+              release = releases.fetch(repo)
+              validate_release(repo, release)
+              products.each { |id| update_offer(id, repo, release) }
+            rescue UpdateError => problem
+              products.each { |id| status(id, 'error', problem.message) }
+            end
           rescue UpdateError => problem
             ids.each { |id| status(id, 'error', problem.message) }
           end
           publish
         end
 
-        def parse_release(repo, body)
+        def parse_catalog(body)
           text = body.dup.force_encoding(Encoding::UTF_8) if body.is_a?(String)
-          unless text && text.valid_encoding?
-            raise UpdateError, '無法讀取 GitHub 正式發行資料，請重新檢查。'
+          raise UpdateError, CATALOG_READ_ERROR unless text && text.valid_encoding?
+
+          catalog = JSON.parse(text, object_class: CatalogObject)
+          unless catalog.is_a?(Hash) && catalog.size == 2 && catalog['schema'].eql?(1)
+            raise UpdateError, CATALOG_FORMAT_ERROR
           end
 
-          item = JSON.parse(text)
+          releases = catalog['releases']
+          unless releases.is_a?(Hash) && releases.size == REPOSITORIES.size && REPOSITORIES.all? { |repo| releases.key?(repo) }
+            raise UpdateError, CATALOG_FORMAT_ERROR
+          end
+
+          releases
+        rescue JSON::ParserError, TypeError, EncodingError
+          raise UpdateError, CATALOG_READ_ERROR
+        end
+
+        def validate_release(repo, item)
+          # A JSON parser can decode escaped Unicode into invalid UTF-8 even after validating the input bytes.
           unless item.is_a?(Hash) && item['draft'] == false && item['prerelease'] == false &&
-                 item['tag_name'].is_a?(String) && item['assets'].is_a?(Array)
+                 item['tag_name'].is_a?(String) && item['tag_name'].ascii_only? && item['assets'].is_a?(Array) &&
+                 (item['body'].nil? || item['body'].is_a?(String))
             raise UpdateError, 'GitHub 正式發行資料無效。'
           end
 
@@ -539,15 +567,11 @@ module StudioX4
                         date = FAMILY_TAG_MATCH.match(tag)
                         date && Date.valid_date?(*date.captures.map(&:to_i))
                       elsif repo == RENDERER_REPO
-                        tag.start_with?('v') && ExtensionCatalogV3.version_parts('renderer', tag.delete_prefix('v'))
+                        tag.start_with?('v') && ExtensionCatalogV4.version_parts('renderer', tag.delete_prefix('v'))
                       else
-                        tag.start_with?('v') && ExtensionCatalogV3.version_parts('face_tiles', tag.delete_prefix('v'))
+                        tag.start_with?('v') && ExtensionCatalogV4.version_parts('face_tiles', tag.delete_prefix('v'))
                       end
           raise UpdateError, 'GitHub 正式發行的版本標籤無效。' unless valid_tag
-
-          item
-        rescue JSON::ParserError, TypeError, EncodingError
-          raise UpdateError, '無法讀取 GitHub 正式發行資料，請重新檢查。'
         end
 
         def update_offer(id, repo, item)
@@ -559,7 +583,7 @@ module StudioX4
             @releases[id] = release.merge(intent: 'install', from: local_state(row))
             status(id, 'installable', "可安裝 v#{release[:version]}。", release)
           when 'loaded'
-            if ExtensionCatalogV3.newer?(id, release[:version], installed)
+            if ExtensionCatalogV4.newer?(id, release[:version], installed)
               @releases[id] = release.merge(intent: 'update', from: local_state(row))
               status(id, 'available', "可更新至 v#{release[:version]}。", release)
             else
@@ -577,9 +601,12 @@ module StudioX4
           names = id == 'renderer' ? RENDERER_ASSET_MATCH : /\A#{Regexp.escape(prefix)}-v(#{SEMVER})\.rbz\z/
           tag = item.fetch('tag_name')
           candidates = item.fetch('assets').each_with_object([]) do |asset, found|
-            next unless asset.is_a?(Hash) && asset['name'].is_a?(String)
+            next unless asset.is_a?(Hash)
 
-            name_match = names.match(asset['name'])
+            name = asset['name']
+            next unless name.is_a?(String) && name.ascii_only?
+
+            name_match = names.match(name)
             next unless name_match
 
             version = name_match[1]
@@ -587,7 +614,7 @@ module StudioX4
 
             found << [version, asset]
           end
-          latest = candidates.max_by { |version, _asset| ExtensionCatalogV3.version_parts(id, version) }
+          latest = candidates.max_by { |version, _asset| ExtensionCatalogV4.version_parts(id, version) }
           unless latest && candidates.count { |version, _asset| version == latest.first } == 1
             raise UpdateError, '正式發行缺少唯一的官方安裝包。'
           end
@@ -596,7 +623,8 @@ module StudioX4
           name = asset.fetch('name')
           url = "https://github.com/#{repo}/releases/download/#{tag}/#{name}"
           size = asset['size']
-          digest = DIGEST_MATCH.match(asset['digest']) if asset['digest'].is_a?(String)
+          digest_text = asset['digest']
+          digest = DIGEST_MATCH.match(digest_text) if digest_text.is_a?(String) && digest_text.ascii_only?
           unless asset['state'] == 'uploaded' && asset['browser_download_url'] == url &&
                  size.is_a?(Integer) && size.between?(1, ASSET_LIMIT) && digest
             raise UpdateError, '官方安裝包的下載位址、大小或 SHA-256 驗證資料無效。'
@@ -658,7 +686,7 @@ module StudioX4
           if job[:inventory_changed] || local_state(row) != release[:from]
             @releases.delete(id)
             if release[:intent] == 'update' && row[:presence] == 'loaded' &&
-               ExtensionCatalogV3.version_parts(id, row[:installed]) && !ExtensionCatalogV3.newer?(id, release[:version], row[:installed])
+               ExtensionCatalogV4.version_parts(id, row[:installed]) && !ExtensionCatalogV4.newer?(id, release[:version], row[:installed])
               status(id, 'current', "目前使用 v#{row[:installed]}，沒有較新的正式版本。", release)
             elsif eligible_for_check?(id)
               status(id, 'error', INVENTORY_CHANGED)

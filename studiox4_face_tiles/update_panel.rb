@@ -2,19 +2,19 @@
 require 'json'
 
 module StudioX4
-  module ExtensionCatalogV3
+  module ExtensionCatalogV4
     module Panel
       product_labels = PRODUCTS.map do |id, product|
         [id, [product.fetch(:name), product.fetch(:purpose)]]
       end
-      HTML = <<~'HTML'.sub('__CATALOG_PRODUCTS__') { JSON.generate(product_labels) }.freeze
+      HTML = <<~'HTML'.sub('__CATALOG_PRODUCTS__') { JSON.generate(product_labels) }.freeze unless const_defined?(:HTML, false)
         <!doctype html>
         <html lang="zh-Hant">
         <head>
           <meta charset="utf-8">
           <meta name="viewport" content="width=device-width, initial-scale=1">
           <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-          <title>StudioX4 外掛目錄</title>
+          <title>StudioX4 Plugins</title>
           <style>
             :root {
               color-scheme: light dark;
@@ -96,10 +96,13 @@ module StudioX4
             button:hover:not([aria-disabled="true"]) { border-color: var(--accent); }
             .update { color: var(--accent-text); background: var(--accent); border-color: var(--accent); }
             .update:hover:not([aria-disabled="true"]) { background: var(--accent-hover); }
+            .launches { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+            .launch { color: var(--accent); white-space: normal; max-width: 100%; overflow-wrap: anywhere; }
             button[aria-disabled="true"] { opacity: 0.58; cursor: default; }
             button:focus, summary:focus, h2:focus { outline: 2px solid var(--focus); outline-offset: 2px; }
-            .description, .row-message { margin-top: 5px; overflow-wrap: anywhere; }
+            .description, .row-message, .launch-status { margin-top: 5px; overflow-wrap: anywhere; }
             .row-message { color: var(--muted); white-space: pre-wrap; }
+            .launch-status { color: var(--muted); font-size: 13px; }
             details { margin-top: 7px; }
             summary { width: fit-content; color: var(--muted); cursor: pointer; font-size: 13px; border-radius: 2px; }
             .release-notes { margin-top: 5px; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -117,13 +120,13 @@ module StudioX4
         <body>
           <main class="page">
             <header>
-              <h1>外掛目錄</h1>
+              <h1>StudioX4 Plugins</h1>
               <button type="button" id="check-updates" aria-disabled="true">檢查更新</button>
             </header>
             <p id="status" role="status" aria-atomic="true">正在載入外掛清單…</p>
             <p id="panel-error" class="error" role="alert" hidden></p>
             <p id="restart-notice" class="notice" role="status" hidden>安裝已完成。請先儲存模型，再重開 SketchUp 以載入外掛。</p>
-            <section id="updates" aria-label="StudioX4 外掛目錄" hidden></section>
+            <section id="updates" aria-label="StudioX4 Plugins" hidden></section>
           </main>
           <script>
             (function () {
@@ -147,6 +150,7 @@ module StudioX4
               const restart = document.getElementById('restart-notice');
               let snapshot = null;
               let pending = null;
+              let launching = false;
 
               function element(tag, className, value) {
                 const node = document.createElement(tag);
@@ -165,7 +169,11 @@ module StudioX4
               }
 
               function locked() {
-                return !snapshot || Boolean(pending || snapshot.checking || snapshot.installing);
+                return !snapshot || Boolean(pending || launching || snapshot.checking || snapshot.installing);
+              }
+
+              function launchLocked() {
+                return !snapshot || launching || pending === 'install_update' || Boolean(snapshot.installing);
               }
 
               function enabled(button, on) {
@@ -174,11 +182,31 @@ module StudioX4
 
               function controls() {
                 const busy = locked();
+                const launchesBusy = launchLocked();
                 enabled(checkButton, !busy);
-                list.setAttribute('aria-busy', busy ? 'true' : 'false');
+                list.setAttribute('aria-busy', launchesBusy ? 'true' : 'false');
                 rows.forEach(function (row) {
                   enabled(row.update, !busy && Boolean(row.update.dataset.intent));
+                  row.launchButtons.forEach(function (button) {
+                    enabled(button, !launchesBusy && !button.hidden);
+                  });
                 });
+              }
+
+              function launch(id, action) {
+                if (launchLocked()) return;
+                launching = true;
+                setError('');
+                controls();
+                text(status, '正在啟動外掛…');
+                try {
+                  window.sketchup.launch_plugin(id, action);
+                } catch (_error) {
+                  launching = false;
+                  controls();
+                  text(status, '外掛未能啟動。');
+                  setError('無法連線至 SketchUp。請關閉此視窗後重開。');
+                }
               }
 
               function request(action, product, intent) {
@@ -232,11 +260,42 @@ module StudioX4
 
                 const description = element('p', 'description');
                 const message = element('p', 'row-message');
+                const launches = element('div', 'launches');
+                const launchStatus = element('p', 'launch-status', '此版本可從既有的選單或工具列啟動。');
+                const launchButtons = new Map();
                 const details = element('details');
                 const notes = element('div', 'release-notes');
                 details.append(element('summary', '', '發行說明'), notes);
-                article.append(head, description, message, details);
-                return { article, name, installed, latest, phase, update, description, message, details, notes };
+                article.append(head, description, launches, launchStatus, message, details);
+                return { article, name, installed, latest, phase, update, description, message, details, notes,
+                         launches, launchStatus, launchButtons };
+              }
+
+              function updateActions(view, actions, launchable) {
+                const visible = new Set();
+                if (launchable && Array.isArray(actions)) actions.forEach(function (choice) {
+                  if (!Array.isArray(choice)) return;
+                  const [id, label] = choice;
+                  if (typeof id !== 'string' || typeof label !== 'string' || visible.has(id)) return;
+                  let button = view.launchButtons.get(id);
+                  if (!button) {
+                    button = element('button', 'launch');
+                    button.type = 'button';
+                    button.setAttribute('aria-describedby', view.installed.id);
+                    button.addEventListener('click', function () {
+                      if (!button.hidden && button.getAttribute('aria-disabled') !== 'true') {
+                        launch(view.article.dataset.productRow, id);
+                      }
+                    });
+                    view.launchButtons.set(id, button);
+                    view.launches.append(button);
+                  }
+                  text(button, label);
+                  visible.add(id);
+                });
+                view.launchButtons.forEach(function (button, id) { button.hidden = !visible.has(id); });
+                view.launches.hidden = visible.size === 0;
+                view.launchStatus.hidden = !launchable || visible.size > 0;
               }
 
               function version(value) {
@@ -277,6 +336,7 @@ module StudioX4
                 text(view.update, label);
                 view.update.setAttribute('aria-label', label + ' ' + name);
                 text(view.description, product[1]);
+                updateActions(view, row.actions, presence === 'loaded' && !installed && !inProgress);
                 const message = String(row.message || '').trim();
                 text(view.message, message);
                 const repeatsVersion = (phase === 'available' && message === '可更新至 ' + latest + '。') ||
@@ -355,6 +415,7 @@ module StudioX4
               window.X4ModelingUpdates = {
                 receive: function (payload) {
                   pending = null;
+                  launching = false;
                   try {
                     const data = JSON.parse(payload);
                     if (!data || !Array.isArray(data.rows)) throw new Error('invalid state');
@@ -381,6 +442,8 @@ module StudioX4
                   setError('無法連線至 SketchUp。請關閉此視窗後重開。');
                 }
               }
+              render({ rows: [] });
+              text(status, '正在載入外掛清單…');
               if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ready, { once: true });
               else ready();
             })();
@@ -405,7 +468,7 @@ module StudioX4
             return @dialog
           end
 
-          dialog = UI::HtmlDialog.new(dialog_title: 'StudioX4 外掛目錄',
+          dialog = UI::HtmlDialog.new(dialog_title: 'StudioX4 Plugins',
                                       preferences_key: 'StudioX4.ModelingUpdates.v1',
                                       style: UI::HtmlDialog::STYLE_DIALOG,
                                       width: 610, height: 520, min_width: 365, min_height: 310,
@@ -417,10 +480,13 @@ module StudioX4
             perform(dialog, '無法檢查更新') { service.check }
           end
           dialog.add_action_callback('install_update') do |_context, id, intent|
-            next unless id.is_a?(String) && !id.empty? && %w[install update].include?(intent)
+            next unless id.is_a?(String) && PRODUCTS.key?(id) && %w[install update].include?(intent)
 
             failure = intent == 'install' ? '無法安裝外掛' : '無法更新外掛'
-            perform(dialog, failure) { service.install(id, intent) }
+            perform(dialog, failure) { service.install(id, intent) unless StudioX4.plugins_install_locked?(id) }
+          end
+          dialog.add_action_callback('launch_plugin') do |_context, id, action_id|
+            launch_plugin(dialog, id, action_id)
           end
           dialog.set_on_closed do
             if @dialog.equal?(dialog)
@@ -435,27 +501,31 @@ module StudioX4
         private
 
         def take_over_legacy_dialog
-          return unless StudioX4.const_defined?(:ModelingUpdatesV2, false)
-          return unless StudioX4::ModelingUpdatesV2.const_defined?(:Panel, false)
-
-          legacy_panel = StudioX4::ModelingUpdatesV2::Panel
-          dialog = legacy_panel.dialog
-          return unless dialog&.visible?
-
-          legacy_service = legacy_panel.instance_variable_get(:@service)
-          if legacy_service && legacy_service.state[:installing]
-            dialog.bring_to_front
-            return dialog
+          StudioX4.legacy_plugins_panels.each do |panel|
+            dialog = panel.dialog
+            next unless dialog&.visible?
+            if legacy_installing?(panel)
+              dialog.bring_to_front
+              return dialog
+            end
+            dialog.close
           end
-
-          dialog.close
           nil
+        end
+
+        def legacy_installing?(panel)
+          legacy_service = panel.instance_variable_get(:@service)
+          legacy_service && legacy_service.state[:installing]
         end
 
         def service
           @service ||= Service.new(inventory: -> { Inventory.read },
-                                   busy: -> { StudioX4.catalog_busy? },
+                                   busy: -> { installation_blocked? },
                                    publish: ->(state = nil) { publish(state) })
+        end
+
+        def installation_blocked?
+          StudioX4.catalog_busy? || StudioX4.legacy_plugins_panels.any? { |panel| legacy_installing?(panel) }
         end
 
         def active?(dialog)
@@ -483,15 +553,46 @@ module StudioX4
           publish
         end
 
+        def launch_plugin(dialog, id, action_id)
+          return unless @ready_dialog.equal?(dialog) && active?(dialog)
+          return unless id.is_a?(String) && PRODUCTS.key?(id) && action_id.is_a?(String)
+
+          action = StudioX4.plugin_action(id, action_id)
+          return unless action
+
+          state = service.state
+          row = state[:rows].find { |entry| entry[:id] == id }
+          if state[:installing] || StudioX4.plugins_install_locked?(id) || !launchable?(row)
+            publish(state)
+            return
+          end
+
+          dialog.close
+          action.call
+        rescue StandardError, LoadError => error
+          UI.messagebox("無法啟動外掛。#{error.message}")
+        end
+
+        def launchable?(row)
+          row && row[:presence] == 'loaded' && !%w[downloading installing installed].include?(row[:phase])
+        end
+
+        def panel_row(row)
+          id = row.fetch(:id)
+          if !%w[installing installed].include?(row[:phase]) && StudioX4.plugins_install_locked?(id)
+            row = row.merge(phase: 'installed')
+          end
+          row.merge(actions: launchable?(row) ? StudioX4.plugin_actions_for(id) : [])
+        end
+
         def publish(state = nil)
           dialog = @ready_dialog
           return unless dialog && active?(dialog)
 
           state = service.state unless state.is_a?(Hash)
-          @restart_required ||= Array(state[:rows] || state['rows']).any? do |row|
-            (row[:phase] || row['phase']).to_s == 'installed'
-          end
-          send_state(dialog, state.merge(panel_error: @panel_error, restart_required: !!@restart_required))
+          rows = state.fetch(:rows).map { |row| panel_row(row) }
+          @restart_required ||= rows.any? { |row| row[:phase] == 'installed' }
+          send_state(dialog, state.merge(rows: rows, panel_error: @panel_error, restart_required: !!@restart_required))
         rescue StandardError => error
           send_state(dialog, rows: [], checking: false, installing: nil,
                              panel_error: "無法顯示更新狀態。#{error.message}")

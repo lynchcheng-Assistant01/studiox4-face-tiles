@@ -35,7 +35,7 @@ module FaceTiles
   # 目的：打開檔案就知道是誰做的、用什麼參數做的。
   # 誠實話：這是**辨識與嚇阻**，不是防拷貝 —— Ruby 外掛是明碼，任何檢查都拿得掉。
   # 真正有用的是「戳印跟著幾何走」：屬性字典存在 .skp 裡，轉手、改名、重新群組都還在。
-  VERSION  = '1.12.1'
+  VERSION  = '1.12.2'
   TOOLNAME = 'X4面磁磚分割系統'
   # 作者／網址／版權／字典名一律取自共用層（studiox4_shared.rb），
   # 這樣以後新增的 StudioX4 外掛改一處就好。共用層沒載入時退回本地值。
@@ -1009,16 +1009,14 @@ module FaceTiles
   end
 
   unless file_loaded?(__FILE__)
-    # 共用同一個 Extensions › StudioX4 分頁。
-    # ⚠ 千萬不要在這裡自己 add_submenu('StudioX4') —— 每呼叫一次就多一個同名分頁，
-    #   以後多個 StudioX4 外掛就會各自開一個。一律走共用層的 StudioX4.menu。
-    m = StudioX4.respond_to?(:menu) ? StudioX4.menu : UI.menu('Extensions').add_submenu('StudioX4')
-    command = UI::Command.new('面磁磚分割…') { StudioX4.with_catalog_modeling_command('face_tiles') { prompt } }
+    label = '面磁磚分割…'
+    action = proc { StudioX4.with_plugins_modeling_command('face_tiles') { prompt } }
+    command = UI::Command.new(label, &action)
     command.tooltip = '面磁磚分割'
     command.status_bar_text = '選取牆面與地坪，依磁磚模數生成可對縫的立體磁磚。'
     command.small_icon = File.join(__dir__, 'icons', 'tiles_24.png')
     command.large_icon = File.join(__dir__, 'icons', 'tiles_32.png')
-    m.add_item(command)
+    StudioX4.register_plugin_action('face_tiles', 'launch', label, &action)
 
     @toolbar = UI::Toolbar.new(TOOLNAME)
     @toolbar.add_item(command)

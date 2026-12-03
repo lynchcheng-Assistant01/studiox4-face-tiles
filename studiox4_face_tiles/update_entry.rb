@@ -2,6 +2,10 @@
 # © 2026 StudioX4 乘四建築師事務所
 
 module StudioX4
+  PLUGIN_PRODUCT_IDS = %w[
+    renderer face_tiles fillet louvres tubes shell slicer bezier_line material_replacer solid_inspector
+  ].freeze unless const_defined?(:PLUGIN_PRODUCT_IDS, false)
+
   # Use the same Extensions submenu when a catalog-only provider loads first.
   unless respond_to?(:menu)
     def self.menu
@@ -27,57 +31,113 @@ module StudioX4
     end
   end
 
-  unless respond_to?(:register_extension_catalog)
-    def self.register_extension_catalog(directory)
-      @extension_catalog_directories ||= []
-      @extension_catalog_directories |= [directory]
-      return if @extension_catalog_scheduled
+  unless respond_to?(:register_plugins_catalog)
+    def self.register_plugins_catalog(directory)
+      @plugins_catalog_directories ||= []
+      @plugins_catalog_directories |= [directory]
+      return if @plugins_catalog_scheduled
 
-      register_modeling_update_provider(3) do
-        bundle = catalog_bundle_directory
-        raise LoadError, '找不到完整的外掛目錄元件，請重新安裝一款 StudioX4 外掛。' unless bundle
+      # Older deferred callbacks share this menu slot. Reserve it while SketchUp
+      # starts so only an already visible legacy entry can coexist with Plugins.
+      legacy_menu = @modeling_update_menu_item
+      legacy_toolbar_scheduled = @extension_catalog_scheduled
+      @modeling_update_menu_item ||= :plugins_pending
+      @modeling_update_menu_scheduled = true
+      @extension_catalog_scheduled = true
+      @plugins_catalog_scheduled = true
 
-        set_catalog_icons(bundle)
+      register_modeling_update_provider(4) do
+        bundle = plugins_bundle_directory
+        raise LoadError, '找不到完整的 Plugins 元件，請重新安裝一款 StudioX4 外掛。' unless bundle
+
+        set_plugins_icons(bundle)
         Sketchup.require(File.join(bundle, 'update_service'))
         Sketchup.require(File.join(bundle, 'update_panel'))
-        StudioX4::ExtensionCatalogV3::Panel.show
+        StudioX4::ExtensionCatalogV4::Panel.show
       end
-      @extension_catalog_scheduled = true
 
       UI.start_timer(0, false) do
-        label = '檢查外掛更新…'
-        command = @extension_catalog_command = UI::Command.new(label) { open_extension_catalog }
-        command.menu_text = label
-        command.tooltip = 'StudioX4 外掛目錄'
-        command.status_bar_text = '查看、安裝及更新 StudioX4 外掛。'
-        set_catalog_icons(catalog_bundle_directory || directory)
-        # The V2 menu, if already created, reads the same provider slot.
-        @modeling_update_menu_item ||= menu.add_item(command)
-
-        @extension_catalog_toolbar = UI::Toolbar.new('StudioX4 外掛目錄')
-        @extension_catalog_toolbar.add_item(command)
-        case @extension_catalog_toolbar.get_last_state
-        when TB_NEVER_SHOWN then @extension_catalog_toolbar.show
-        when TB_VISIBLE then @extension_catalog_toolbar.restore
-        end
+        command = @extension_catalog_command unless legacy_menu
+        command ||= UI::Command.new('Plugins') { open_extension_catalog }
+        @plugins_command = command
+        command.menu_text = 'Plugins'
+        command.tooltip = 'StudioX4 Plugins'
+        command.status_bar_text = '啟動、安裝及更新 StudioX4 外掛。'
+        set_plugins_icons(plugins_bundle_directory || directory)
+        item = menu.add_item(command)
+        @modeling_update_menu_item = item unless legacy_menu
+        # A V3 toolbar callback may still be queued. Its command uses the same provider.
+        install_plugins_toolbar(command) unless legacy_toolbar_scheduled
       end
     end
-    def self.catalog_bundle_directory
-      @extension_catalog_directories.find do |directory|
+
+    def self.plugins_bundle_directory
+      @plugins_catalog_directories.find do |directory|
         %w[update_service.rb update_panel.rb catalog_24.png catalog_32.png].all? do |filename|
           File.file?(File.join(directory, filename))
         end
       end
     end
 
-    def self.set_catalog_icons(directory)
-      return if !@extension_catalog_command || @extension_catalog_icon_directory == directory
+    def self.set_plugins_icons(directory)
+      return if @plugins_icon_directory == directory
 
-      @extension_catalog_command.small_icon = File.join(directory, 'catalog_24.png')
-      @extension_catalog_command.large_icon = File.join(directory, 'catalog_32.png')
-      @extension_catalog_icon_directory = directory
+      commands = [@plugins_command, @extension_catalog_command].compact.uniq
+      return if commands.empty?
+
+      commands.each do |command|
+        command.small_icon = File.join(directory, 'catalog_24.png')
+        command.large_icon = File.join(directory, 'catalog_32.png')
+      end
+      @plugins_icon_directory = directory
     end
-    private_class_method :catalog_bundle_directory, :set_catalog_icons
+
+    def self.install_plugins_toolbar(command)
+      @extension_catalog_toolbar = UI::Toolbar.new('StudioX4 外掛目錄')
+      @extension_catalog_toolbar.add_item(command)
+      case @extension_catalog_toolbar.get_last_state
+      when TB_NEVER_SHOWN then @extension_catalog_toolbar.show
+      when TB_VISIBLE then @extension_catalog_toolbar.restore
+      end
+    end
+    private_class_method :plugins_bundle_directory, :set_plugins_icons, :install_plugins_toolbar
+  end
+
+  unless respond_to?(:register_plugin_action)
+    def self.register_plugin_action(product_id, action_id, label, &action)
+      return unless PLUGIN_PRODUCT_IDS.include?(product_id) && action_id.is_a?(String) &&
+                    /\A[a-z][a-z0-9_]*\z/.match?(action_id) && label.is_a?(String) && !label.strip.empty? && action
+
+      actions = ((@plugins_actions ||= {})[product_id] ||= {})
+      entry = actions[action_id] ||= [label.dup.freeze, action].freeze
+      entry.last
+    end
+  end
+
+  unless respond_to?(:plugin_actions_for)
+    def self.plugin_actions_for(product_id)
+      actions = @plugins_actions&.fetch(product_id, nil)
+      return [] unless actions
+
+      actions.map { |id, (label, _action)| [id, label] }
+    end
+  end
+
+  unless respond_to?(:plugin_action)
+    def self.plugin_action(product_id, action_id)
+      @plugins_actions&.dig(product_id, action_id, 1)
+    end
+  end
+
+  unless respond_to?(:legacy_plugins_panels)
+    def self.legacy_plugins_panels
+      %i[ExtensionCatalogV3 ModelingUpdatesV2].map do |name|
+        next unless const_defined?(name, false)
+
+        catalog = const_get(name, false)
+        catalog.const_get(:Panel, false) if catalog.const_defined?(:Panel, false)
+      end.compact
+    end
   end
 
   unless respond_to?(:register_catalog_busy)
@@ -115,10 +175,26 @@ module StudioX4
     private_class_method :legacy_renderer_busy?
   end
 
-  unless respond_to?(:catalog_install_locked?)
+  unless respond_to?(:plugins_install_locked?)
+    def self.plugins_install_locked?(id)
+      return false unless PLUGIN_PRODUCT_IDS.include?(id)
+      return true if const_defined?(:ExtensionCatalogV4, false) &&
+                     ExtensionCatalogV4.const_defined?(:Panel, false) && ExtensionCatalogV4::Panel.install_locked?(id)
+
+      legacy_plugins_panels.any? do |panel|
+        if panel.respond_to?(:install_locked?)
+          panel.install_locked?(id)
+        elsif (service = panel.instance_variable_get(:@service))
+          Array(service.state[:rows]).any? do |row|
+            row[:id] == id && %w[installing installed].include?(row[:phase])
+          end
+        end
+      end
+    end
+
+    # Already loaded V3 commands call this name from their toolbar guards.
     def self.catalog_install_locked?(id)
-      const_defined?(:ExtensionCatalogV3, false) &&
-        ExtensionCatalogV3.const_defined?(:Panel, false) && ExtensionCatalogV3::Panel.install_locked?(id)
+      plugins_install_locked?(id)
     end
   end
 
@@ -130,6 +206,12 @@ module StudioX4
       end
 
       with_modeling_command(&work)
+    end
+  end
+
+  unless respond_to?(:with_plugins_modeling_command)
+    def self.with_plugins_modeling_command(id, &work)
+      with_catalog_modeling_command(id, &work)
     end
   end
 
@@ -179,4 +261,4 @@ module StudioX4
 end
 
 # Keep release requests and the HTML dialog out of SketchUp's startup path.
-StudioX4.register_extension_catalog(File.dirname(__FILE__))
+StudioX4.register_plugins_catalog(File.dirname(__FILE__))

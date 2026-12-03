@@ -4,9 +4,9 @@
 
 ## 安裝
 
-1. 下載本批正式版的 `.rbz`。[面磁磚分割 v1.12.1](https://github.com/lynchcheng-Assistant01/studiox4-face-tiles/releases/tag/v1.12.1)
+1. 下載本批正式版的 `.rbz`。[面磁磚分割 v1.12.2](https://github.com/lynchcheng-Assistant01/studiox4-face-tiles/releases/tag/v1.12.2)
 2. 在 SketchUp 開啟「擴充功能管理員」，按「安裝擴充功能」並選取 `.rbz`。
-3. 儲存模型並重新開啟 SketchUp。在「擴充功能 → StudioX4 → 面磁磚分割…」或工具列的 **面磁磚分割** 開啟外掛。
+3. 儲存模型並重新開啟 SketchUp。在「擴充功能 → StudioX4 → Plugins」或工具列的 **面磁磚分割** 開啟外掛。
 
 v1.10.0 改進矩形大面排磚、放樣吸附和尺寸檢查。第二點與基準點重合或方向垂直時，可保留第一點重選。完成視窗列出整磚、裁磚和扣除磚縫的放樣淨面積，結果群組會保留這三項數據。淨面積依放樣平面計算，未含備料損耗。
 
@@ -18,11 +18,11 @@ v1.10.1 另通過 Windows 模擬驗收，包括中文路徑安裝與升級、兩
 
 ## 在 SketchUp 裡安裝與更新
 
-v1.12.1 的 **擴充功能 → StudioX4 → 檢查外掛更新…** 和 **StudioX4 外掛目錄** 工具列圖示會開啟十款共用目錄，X4 Renderer 排第一。按 **檢查更新** 取得正式版號，再逐款選擇 **安裝** 或 **立即更新**。看到「已安裝，待重開」後，儲存模型、關閉並重新開啟 SketchUp。
+v1.12.2 的 **擴充功能 → StudioX4 → Plugins** 和 **StudioX4 外掛目錄** 工具列圖示會開啟十款共用目錄，X4 Renderer 排第一。按 **檢查更新** 取得正式版號，再逐款選擇 **安裝** 或 **立即更新**。看到「已安裝，待重開」後，儲存模型、關閉並重新開啟 SketchUp。
 
-第一次使用 X4 時，從本批正式發行任選一個 RBZ，用擴充功能管理員安裝並重開 SketchUp，就能從目錄補裝面磁磚或其他工具。[面磁磚分割 v1.12.1](https://github.com/lynchcheng-Assistant01/studiox4-face-tiles/releases/tag/v1.12.1) · [建模外掛組 v2026.12.3](https://github.com/lynchcheng-Assistant01/studiox4-sketchup-tools/releases/tag/v2026.12.3) · [X4 Renderer v3.10](https://github.com/lynchcheng-Assistant01/studiox4-render-downloads/releases/tag/v3.10)
+第一次使用 X4 時，從本批正式發行任選一個 RBZ，用擴充功能管理員安裝並重開 SketchUp，就能從目錄補裝面磁磚或其他工具。[面磁磚分割 v1.12.2](https://github.com/lynchcheng-Assistant01/studiox4-face-tiles/releases/tag/v1.12.2) · [建模外掛組 v2026.12.3.2](https://github.com/lynchcheng-Assistant01/studiox4-sketchup-tools/releases/tag/v2026.12.3.2) · [X4 Renderer v3.11](https://github.com/lynchcheng-Assistant01/studiox4-render-downloads/releases/tag/v3.11)
 
-共用目錄在 macOS 的 SketchUp 2026.1.257 經過安裝、更新及重開測試。Windows 以 Wine 的 Windows x64 Ruby 和 SketchUp API 模擬驗證，Windows 桌面版 SketchUp 尚未實機驗證。[十款清單與驗證範圍](https://github.com/lynchcheng-Assistant01/studiox4-sketchup-tools/blob/v2026.12.3/docs/unified-catalog.md)
+本批以 macOS 的 SketchUp 2027.0.300 驗證共用目錄。Windows 以 Wine 的 Windows x64 Ruby 和 SketchUp API 模擬驗證，Windows 桌面版 SketchUp 尚未實機驗證。[十款清單與驗證範圍](https://github.com/lynchcheng-Assistant01/studiox4-sketchup-tools/blob/v2026.12.3.2/docs/unified-catalog.md)
 
 ## 使用
 
