@@ -7,8 +7,189 @@ require 'tmpdir'
 require 'uri'
 
 module StudioX4
-  module ModelingUpdatesV2
+  module ExtensionCatalogV3
     unless const_defined?(:Service, false)
+      NUM = '(?:0|[1-9][0-9]*)'
+      SEMVER = "#{NUM}\\.#{NUM}\\.#{NUM}"
+      RENDERER_VERSION = "#{NUM}\\.#{NUM}(?:\\.#{NUM})?"
+      VERSION_MATCH = /\A#{SEMVER}\z/
+      RENDERER_VERSION_MATCH = /\A#{RENDERER_VERSION}\z/
+
+      def self.version_parts(id, value)
+        valid = id == 'renderer' ? RENDERER_VERSION_MATCH : VERSION_MATCH
+        return unless value.is_a?(String) && valid.match?(value)
+
+        parts = value.split('.').map(&:to_i)
+        parts << 0 if parts.length == 2
+        parts
+      end
+
+      def self.newer?(id, target, installed)
+        (version_parts(id, target) <=> version_parts(id, installed)) == 1
+      end
+
+      PRODUCTS = {
+        'renderer' => {
+          name: 'X4 Renderer', registered_name: 'StudioX4 OpenAI Render', loader: 'studiox4_openai_render',
+          purpose: '以目前視角與材質生成寫實圖，並疊回 SketchUp 線稿核對。'
+        },
+        'face_tiles' => {
+          name: 'X4面磁磚分割系統', loader: 'studiox4_face_tiles',
+          purpose: '為地板、牆面與天花放樣，生成磁磚與轉角收邊。'
+        },
+        'fillet' => {
+          name: 'X4圓角倒角系統', loader: 'studiox4_fillet',
+          purpose: '為實體稜線製作圓角或倒角。'
+        },
+        'louvres' => {
+          name: 'X4格柵/百葉系統', loader: 'studiox4_louvres',
+          purpose: '沿面與開口的輪廓生成可傾斜的格柵葉片。'
+        },
+        'tubes' => {
+          name: 'X4線轉管系統', loader: 'studiox4_tubes',
+          purpose: '將路徑轉成指定截面的管件，處理轉角與分岔。'
+        },
+        'shell' => {
+          name: 'X4 Shell', loader: 'x4_shell',
+          purpose: '為選取的曲面加厚，建立可預覽的封閉殼體。'
+        },
+        'slicer' => {
+          name: 'X4 Slicer', loader: 'x4_slicer',
+          purpose: '從封閉母體產生可交錯組裝的肋板，並輸出排料 DXF。'
+        },
+        'bezier_line' => {
+          name: 'X4 Bezier Line', loader: 'x4_bezier_line',
+          purpose: '以控制點繪製 Bézier 曲線，並可調整曲線與分段數。'
+        },
+        'material_replacer' => {
+          name: 'X4 Material Replacer', loader: 'x4_material_replacer',
+          purpose: '替換模型材質，或獨立調整選取物件的貼圖定位。'
+        },
+        'solid_inspector' => {
+          name: 'X4 Solid Inspector', loader: 'x4_solid_inspector',
+          purpose: '檢查群組與元件的實體問題，定位缺陷並修補開口。'
+        }
+      }.transform_values(&:freeze).freeze
+
+      module Inventory
+        RUBY_EXTENSION = /\.(?:rb|rbe|rbs)\z/i
+        LOADER_LIMIT = 32 * 1024
+        VERSION_LITERAL = /(['"])(#{RENDERER_VERSION})\1/
+        LOADER_VERSION = /^[ \t]*(?:ext|extension)\.version[ \t]*=[ \t]*(?:#{VERSION_LITERAL}|(VERSION))(?:\.freeze)?[ \t]*(?:#[^\n]*)?\r?$/
+        BEZIER_VERSION = /^[ \t]*VERSION[ \t]*=[ \t]*#{VERSION_LITERAL}(?:\.freeze)?[ \t]*(?:#[^\n]*)?\r?$/
+        LOADER_IDS = PRODUCTS.transform_values { |product| product.fetch(:loader) }.invert.freeze
+        REGISTERED_IDS = PRODUCTS.transform_values do |product|
+          product.fetch(:registered_name, product.fetch(:name))
+        end.invert.freeze
+
+        def self.read
+          loaded = StudioX4.modeling_update_versions
+          registry = registered_extensions
+          files = plugin_files
+          PRODUCTS.each_key.with_object({}) do |id, result|
+            result[id] = local_state(id, loaded[id], registry && registry[id], !registry.nil?, files)
+          end
+        end
+
+        def self.registered_extensions
+          groups = {}
+          Sketchup.extensions.each do |extension|
+            path = extension.respond_to?(:extension_path) ? extension.extension_path : nil
+            basename = File.basename(path.to_s.tr('\\', '/')).downcase
+            loader = basename.sub(RUBY_EXTENSION, '')
+            id = LOADER_IDS[loader] unless loader == basename
+            id ||= REGISTERED_IDS[extension.name]
+            (groups[id] ||= []) << extension if id
+          end
+          groups
+        rescue StandardError
+          nil
+        end
+
+        def self.plugin_files
+          directory = Sketchup.find_support_file('Plugins')
+          return unless directory && File.directory?(directory)
+
+          entries = Dir.entries(directory).each_with_object({}) { |name, list| list[name.downcase] = name }
+          PRODUCTS.each_with_object({}) do |(id, product), files|
+            loader = product.fetch(:loader)
+            if (plain = entries[loader + '.rb'])
+              files[id] = plain_loader_version(File.join(directory, plain), id) || true
+            elsif %w[.rbe .rbs].any? { |suffix| entries.key?(loader + suffix) }
+              files[id] = true
+            elsif (folder = entries[loader])
+              contents = Dir.entries(File.join(directory, folder))
+              files[id] = contents.any? { |name| RUBY_EXTENSION.match?(name) }
+            end
+          end
+        rescue SystemCallError, IOError, EncodingError
+          nil
+        end
+
+        # Read only the known outer loader. Plain version assignments are data.
+        def self.plain_loader_version(path, id)
+          return unless File.file?(path)
+
+          bytes = File.binread(path, LOADER_LIMIT + 1)
+          return unless bytes && bytes.bytesize <= LOADER_LIMIT
+
+          assignments = bytes.scan(LOADER_VERSION)
+          return unless assignments.length == 1
+
+          _quote, version, constant = assignments.first
+          if id == 'bezier_line' && constant
+            declared = bytes.scan(BEZIER_VERSION)
+            version = declared.first.last if declared.length == 1
+          end
+          version if ExtensionCatalogV3.version_parts(id, version)
+        rescue SystemCallError, IOError
+          nil
+        end
+
+        def self.local_state(id, running, entries, registry_ok, files)
+          if entries && entries.size > 1
+            return { presence: 'unknown', version: nil }
+          end
+
+          on_disk = files && files[id]
+          disk_version = on_disk if on_disk.is_a?(String)
+          if entries && (entry = entries.first)
+            registered = entry.version
+            installed = newest_version(id, registered, disk_version)
+            if entry.respond_to?(:load_on_start?) && !entry.load_on_start?
+              return { presence: 'disabled', version: installed }
+            end
+            loaded = entry.respond_to?(:loaded?) ? entry.loaded? : !!running
+            return loaded_state(id, running || registered, installed) if loaded
+
+            return { presence: 'unloaded', version: installed }
+          end
+          return loaded_state(id, running, disk_version) if running
+          return { presence: 'unloaded', version: disk_version } if on_disk
+
+          { presence: (registry_ok && files ? 'missing' : 'unknown'), version: nil }
+        rescue StandardError
+          { presence: 'unknown', version: nil }
+        end
+
+        def self.newest_version(id, registered, disk_version)
+          return registered unless disk_version
+          return disk_version unless ExtensionCatalogV3.version_parts(id, registered)
+
+          ExtensionCatalogV3.newer?(id, disk_version, registered) ? disk_version : registered
+        end
+
+        def self.loaded_state(id, running, installed)
+          if ExtensionCatalogV3.newer?(id, installed, running)
+            return { presence: 'unloaded', version: installed }
+          end
+
+          { presence: 'loaded', version: running }
+        end
+        private_class_method :registered_extensions, :plugin_files, :plain_loader_version, :local_state,
+                             :newest_version, :loaded_state
+      end
+
       class UpdateError < StandardError; end
 
       # Keep the native request alive until the callback or deadline. SketchUp
@@ -137,19 +318,12 @@ module StudioX4
         OWNER = 'lynchcheng-Assistant01'
         TILES_REPO = "#{OWNER}/studiox4-face-tiles"
         FAMILY_REPO = "#{OWNER}/studiox4-sketchup-tools"
-        NUM = '(?:0|[1-9][0-9]*)'
-        SEMVER = "#{NUM}\\.#{NUM}\\.#{NUM}"
-        VERSION_MATCH = /\A#{SEMVER}\z/
-        FAMILY_TAG_MATCH = /\Av([0-9]{4})\.(#{NUM})\.(#{NUM})(?:\.#{NUM})?\z/
+        RENDERER_REPO = "#{OWNER}/studiox4-render-downloads"
+        RENDERER_ASSET_MATCH = /\AStudioX4-OpenAI-Render-(#{RENDERER_VERSION})-mac-windows\.rbz\z/
+        FAMILY_TAG_MATCH = /\Av([0-9]{4})\.([1-9][0-9]?)\.([1-9][0-9]?)(?:\.#{NUM})?\z/
         DIGEST_MATCH = /\Asha256:([a-f0-9]{64})\z/
         META_LIMIT = 512 * 1024
         ASSET_LIMIT = 64 * 1024 * 1024
-        TITLES = {
-          'face_tiles' => 'X4面磁磚分割系統',
-          'fillet' => 'X4圓角倒角系統',
-          'louvres' => 'X4格柵/百葉系統',
-          'tubes' => 'X4線轉管系統'
-        }.freeze
         PRESENCES = %w[loaded missing disabled unloaded unknown].freeze
         OFFER_PHASE = { 'install' => 'installable', 'update' => 'available' }.freeze
         PRESENCE_MESSAGES = {
@@ -158,7 +332,7 @@ module StudioX4
           'unloaded' => '已安裝但未載入。請重新開啟 SketchUp 或在擴充功能管理員檢查。',
           'unknown' => '無法確認本機安裝狀態。請在擴充功能管理員檢查。'
         }.freeze
-        BUSY_MESSAGE = '目前有建模工作正在執行，完成後可再安裝或更新。'
+        BUSY_MESSAGE = '目前有建模或渲染工作正在執行，完成後可再安裝或更新。'
         INSTALLED_INVALID = '讀不到有效的已載入版本。'
         INVENTORY_CHANGED = '本機安裝狀態已變更，請重新檢查正式發行。'
 
@@ -167,8 +341,8 @@ module StudioX4
           @busy = busy
           @publish = publish
           @http = GithubHttp.new
-          @rows = TITLES.each_with_object({}) do |(id, name), rows|
-            rows[id] = { id: id, name: name, presence: 'unknown', installed: nil, version: nil,
+          @rows = PRODUCTS.each_with_object({}) do |(id, product), rows|
+            rows[id] = { id: id, name: product.fetch(:name), presence: 'unknown', installed: nil, version: nil,
                          phase: 'idle', message: PRESENCE_MESSAGES.fetch('unknown'), notes: nil }
           end
           @checks = {}
@@ -182,6 +356,10 @@ module StudioX4
             row.transform_values { |value| value.is_a?(String) ? value.dup : value }
           end
           { rows: rows, checking: !@checks.empty?, installing: !@install_job.nil? }
+        end
+
+        def install_locked?(id)
+          %w[installing installed].include?(@rows.dig(id, :phase))
         end
 
         def check
@@ -252,11 +430,10 @@ module StudioX4
         private
 
         def repository(id)
-          id == 'face_tiles' ? TILES_REPO : FAMILY_REPO
-        end
+          return TILES_REPO if id == 'face_tiles'
+          return RENDERER_REPO if id == 'renderer'
 
-        def version_parts(value)
-          value.split('.').map(&:to_i) if value.is_a?(String) && VERSION_MATCH.match?(value)
+          FAMILY_REPO
         end
 
         def inventory_records
@@ -313,7 +490,7 @@ module StudioX4
         end
 
         def reset_local_phase(id, row)
-          if row[:presence] == 'loaded' && !version_parts(row[:installed])
+          if row[:presence] == 'loaded' && !ExtensionCatalogV3.version_parts(id, row[:installed])
             status(id, 'error', INSTALLED_INVALID)
           elsif @checks.key?(repository(id)) && eligible_for_check?(id)
             status(id, 'checking', '正在檢查 GitHub 正式版本…')
@@ -325,7 +502,7 @@ module StudioX4
         def eligible_for_check?(id)
           row = @rows.fetch(id)
           row[:phase] != 'installed' &&
-            (row[:presence] == 'missing' || (row[:presence] == 'loaded' && version_parts(row[:installed])))
+            (row[:presence] == 'missing' || (row[:presence] == 'loaded' && ExtensionCatalogV3.version_parts(id, row[:installed])))
         end
 
         def complete_check(repo, token, body, error)
@@ -358,11 +535,13 @@ module StudioX4
           end
 
           tag = item['tag_name']
-          valid_tag = if repo == TILES_REPO
-                        tag.start_with?('v') && version_parts(tag[1..-1])
-                      else
+          valid_tag = if repo == FAMILY_REPO
                         date = FAMILY_TAG_MATCH.match(tag)
                         date && Date.valid_date?(*date.captures.map(&:to_i))
+                      elsif repo == RENDERER_REPO
+                        tag.start_with?('v') && ExtensionCatalogV3.version_parts('renderer', tag.delete_prefix('v'))
+                      else
+                        tag.start_with?('v') && ExtensionCatalogV3.version_parts('face_tiles', tag.delete_prefix('v'))
                       end
           raise UpdateError, 'GitHub 正式發行的版本標籤無效。' unless valid_tag
 
@@ -380,7 +559,7 @@ module StudioX4
             @releases[id] = release.merge(intent: 'install', from: local_state(row))
             status(id, 'installable', "可安裝 v#{release[:version]}。", release)
           when 'loaded'
-            if newer?(release[:version], installed)
+            if ExtensionCatalogV3.newer?(id, release[:version], installed)
               @releases[id] = release.merge(intent: 'update', from: local_state(row))
               status(id, 'available', "可更新至 v#{release[:version]}。", release)
             else
@@ -394,8 +573,8 @@ module StudioX4
         end
 
         def select_asset(id, repo, item)
-          prefix = "studiox4-#{id.tr('_', '-')}"
-          names = /\A#{Regexp.escape(prefix)}-v(#{SEMVER})\.rbz\z/
+          prefix = PRODUCTS.fetch(id).fetch(:loader).tr('_', '-')
+          names = id == 'renderer' ? RENDERER_ASSET_MATCH : /\A#{Regexp.escape(prefix)}-v(#{SEMVER})\.rbz\z/
           tag = item.fetch('tag_name')
           candidates = item.fetch('assets').each_with_object([]) do |asset, found|
             next unless asset.is_a?(Hash) && asset['name'].is_a?(String)
@@ -404,11 +583,11 @@ module StudioX4
             next unless name_match
 
             version = name_match[1]
-            next if repo == TILES_REPO && "v#{version}" != tag
+            next if repo != FAMILY_REPO && "v#{version}" != tag
 
             found << [version, asset]
           end
-          latest = candidates.max_by { |version, _asset| version_parts(version) }
+          latest = candidates.max_by { |version, _asset| ExtensionCatalogV3.version_parts(id, version) }
           unless latest && candidates.count { |version, _asset| version == latest.first } == 1
             raise UpdateError, '正式發行缺少唯一的官方安裝包。'
           end
@@ -442,7 +621,7 @@ module StudioX4
             end
             return unless ready_to_install?(job)
 
-            status(id, 'installing', '正在安裝新版…', release)
+            status(id, 'installing', '正在安裝外掛…', release)
             publish
             return unless ready_to_install?(job)
 
@@ -479,7 +658,7 @@ module StudioX4
           if job[:inventory_changed] || local_state(row) != release[:from]
             @releases.delete(id)
             if release[:intent] == 'update' && row[:presence] == 'loaded' &&
-               version_parts(row[:installed]) && !newer?(release[:version], row[:installed])
+               ExtensionCatalogV3.version_parts(id, row[:installed]) && !ExtensionCatalogV3.newer?(id, release[:version], row[:installed])
               status(id, 'current', "目前使用 v#{row[:installed]}，沒有較新的正式版本。", release)
             elsif eligible_for_check?(id)
               status(id, 'error', INVENTORY_CHANGED)
@@ -494,10 +673,6 @@ module StudioX4
           end
 
           true
-        end
-
-        def newer?(target, installed)
-          (version_parts(target) <=> version_parts(installed)) == 1
         end
 
         def status(id, phase, message, release = nil)

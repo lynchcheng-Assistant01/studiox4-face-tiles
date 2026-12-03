@@ -11,7 +11,9 @@ STAGING=$(mktemp -d "${TMPDIR:-/tmp}/studiox4-face-tiles.XXXXXX")
 trap 'rm -rf "$STAGING"' EXIT
 mkdir "$STAGING/studiox4_face_tiles"
 cp studiox4_face_tiles.rb "$STAGING/"
-cp studiox4_face_tiles/*.rb LICENSE.txt "$STAGING/studiox4_face_tiles/"
+cp studiox4_face_tiles/*.rb studiox4_face_tiles/catalog_*.png LICENSE.txt "$STAGING/studiox4_face_tiles/"
+mkdir "$STAGING/studiox4_face_tiles/icons"
+cp studiox4_face_tiles/icons/*.png "$STAGING/studiox4_face_tiles/icons/"
 (
   cd "$STAGING"
   zip -r -X -q extension.rbz studiox4_face_tiles.rb studiox4_face_tiles

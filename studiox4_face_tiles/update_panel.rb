@@ -2,9 +2,12 @@
 require 'json'
 
 module StudioX4
-  module ModelingUpdatesV2
+  module ExtensionCatalogV3
     module Panel
-      HTML = <<~'HTML'.freeze
+      product_labels = PRODUCTS.map do |id, product|
+        [id, [product.fetch(:name), product.fetch(:purpose)]]
+      end
+      HTML = <<~'HTML'.sub('__CATALOG_PRODUCTS__') { JSON.generate(product_labels) }.freeze
         <!doctype html>
         <html lang="zh-Hant">
         <head>
@@ -135,12 +138,7 @@ module StudioX4
                 ['loaded', '已載入'], ['missing', '未安裝'], ['disabled', '已停用'],
                 ['unloaded', '尚未載入'], ['unknown', '無法判讀']
               ]);
-              const products = new Map([
-                ['face_tiles', ['X4 面磁磚分割', '為地板、牆面與天花放樣，生成磁磚與轉角收邊。']],
-                ['fillet', ['X4 圓角倒角', '為實體稜線製作圓角或倒角。']],
-                ['louvres', ['X4 格柵／百葉', '沿面與開口的輪廓生成可傾斜的格柵葉片。']],
-                ['tubes', ['X4 線轉管', '將路徑轉成指定截面的管件，處理轉角與分岔。']]
-              ]);
+              const products = new Map(__CATALOG_PRODUCTS__);
               const rows = new Map();
               const list = document.getElementById('updates');
               const checkButton = document.getElementById('check-updates');
@@ -279,7 +277,6 @@ module StudioX4
                 text(view.update, label);
                 view.update.setAttribute('aria-label', label + ' ' + name);
                 text(view.description, product[1]);
-                view.description.hidden = presence !== 'missing' || installed;
                 const message = String(row.message || '').trim();
                 text(view.message, message);
                 const repeatsVersion = (phase === 'available' && message === '可更新至 ' + latest + '。') ||
@@ -395,7 +392,14 @@ module StudioX4
       class << self
         attr_reader :dialog
 
+        def install_locked?(id)
+          !!(@service && @service.install_locked?(id))
+        end
+
         def show
+          legacy_dialog = take_over_legacy_dialog
+          return legacy_dialog if legacy_dialog
+
           if @dialog && @dialog.visible?
             @dialog.bring_to_front
             return @dialog
@@ -430,9 +434,27 @@ module StudioX4
 
         private
 
+        def take_over_legacy_dialog
+          return unless StudioX4.const_defined?(:ModelingUpdatesV2, false)
+          return unless StudioX4::ModelingUpdatesV2.const_defined?(:Panel, false)
+
+          legacy_panel = StudioX4::ModelingUpdatesV2::Panel
+          dialog = legacy_panel.dialog
+          return unless dialog&.visible?
+
+          legacy_service = legacy_panel.instance_variable_get(:@service)
+          if legacy_service && legacy_service.state[:installing]
+            dialog.bring_to_front
+            return dialog
+          end
+
+          dialog.close
+          nil
+        end
+
         def service
-          @service ||= Service.new(inventory: -> { StudioX4.modeling_update_inventory },
-                                   busy: -> { StudioX4.modeling_update_busy? },
+          @service ||= Service.new(inventory: -> { Inventory.read },
+                                   busy: -> { StudioX4.catalog_busy? },
                                    publish: ->(state = nil) { publish(state) })
         end
 
