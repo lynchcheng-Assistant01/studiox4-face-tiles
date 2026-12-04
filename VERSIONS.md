@@ -18,3 +18,5 @@ GitHub 的下載檔名為 `studiox4-face-tiles-<發行標籤>.rbz`。下表列�
 | `v1.10.1` | `studiox4-face-tiles-v1.10.1.rbz` | 對心錯縫、天花格網方向及尺寸重試通過原生回歸 |
 | `v1.11.0` | `studiox4-face-tiles-v1.11.0.rbz` | 在 StudioX4 選單檢查更新、閱讀版本說明並安裝官方新版 |
 | `v1.12.0` | `studiox4-face-tiles-v1.12.0.rbz` | 更新中心列出四款，未安裝項目可由使用者逐款點選安裝 |
+| `v1.12.2` | `studiox4-face-tiles-v1.12.2.rbz` | 從 StudioX4 Plugins 啟動、安裝和更新 |
+| `v1.12.4` | `studiox4-face-tiles-v1.12.4.rbz` | 公制尺寸輸入、放樣重選、分段矩形與凸角收邊 |

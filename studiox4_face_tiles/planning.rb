@@ -8,12 +8,12 @@ module FaceTiles
     LIMITS = {
       edges: 30_000, joins: 30_000, axes: 30_000, sources: 2_000, classifications: 120_000,
       polygons: 100_000, rows: 160_000, clips: 250_000,
-      tiles: 30_000, fragments: 2_000, vertices: 180_000, miters: 300_000
+      tiles: 30_000, discarded_cells: 30_000, fragments: 2_000, vertices: 180_000, miters: 300_000
     }.freeze
 
     LABELS = { edges: '選取邊數', joins: '面與面接合數', axes: '方向判斷邊數', sources: '來源面數',
                classifications: '樓層判斷次數', polygons: '輪廓數', rows: '排磚列數', clips: '裁切格數',
-               tiles: '磁磚片數', fragments: '多片段磚數', vertices: '頂點數', miters: '對接頂點比對數' }.freeze
+               tiles: '磁磚片數', discarded_cells: '略過的碎格', fragments: '多片段磚數', vertices: '頂點數', miters: '對接頂點比對數' }.freeze
 
     attr_reader :counts
 
@@ -34,6 +34,8 @@ module FaceTiles
   end
 
   MAX_SELECTED_FACES = 2_000
+  GRID_ALIGNMENT_TOLERANCE = 1e-9
+  MIN_TILE_AREA_MM2 = 4
   HORIZONTAL_MODES = [
     [:auto, '自動（共邊牆頂判為天花）'],
     [:floor, '地板（水平面全部向上）'],
@@ -166,7 +168,8 @@ module FaceTiles
     elsif floor_ids.map { |i| (to_mm(bounds[i][0]) * 10).round }.uniq.length > 1
       notes << '偵測到多個地板標高，牆磚依相鄰地板的完成面起算。'
     end
-    [frames, slab + thickness, notes]
+    finished_floor = slab + thickness unless roles.all? { |role| role == :ceiling }
+    [frames, finished_floor, notes]
   end
 
   # Only four distinct corners on local grid axes qualify for rectangular clipping.
@@ -175,7 +178,7 @@ module FaceTiles
 
     left, right = poly.map(&:first).minmax
     bottom, top = poly.map(&:last).minmax
-    tolerance = 1e-9
+    tolerance = GRID_ALIGNMENT_TOLERANCE
     return if right - left < DEDUPE_TOL || top - bottom < DEDUPE_TOL
     corners = poly.map do |s, t|
       return unless (s - left).abs <= tolerance || (s - right).abs <= tolerance
@@ -185,16 +188,30 @@ module FaceTiles
     [left, bottom, right, top] if corners.uniq.length == 4
   end
 
+  def self.grid_outline_corners(outline)
+    return outline if outline.length <= 4
+
+    tolerance = GRID_ALIGNMENT_TOLERANCE
+    outline.each_index.each_with_object([]) do |i, corners|
+      previous = outline[i - 1]
+      point = outline[i]
+      following = outline[(i + 1) % outline.length]
+      on_row = (previous[1] - point[1]).abs <= tolerance && (following[1] - point[1]).abs <= tolerance &&
+               point[0].between?(*[previous[0], following[0]].minmax)
+      on_column = (previous[0] - point[0]).abs <= tolerance && (following[0] - point[0]).abs <= tolerance &&
+                  point[1].between?(*[previous[1], following[1]].minmax)
+      corners << point unless on_row || on_column
+    end
+  end
+
   def self.tile_polygons(face, frame, work)
     org, a1, a2 = frame.values_at(:o, :a1, :a2)
     if frame[:adds].empty? && frame[:keeps].empty? && frame[:boxes].empty? && face.loops.length == 1
-      vertices = face.outer_loop.vertices
-      if vertices.length == 4
-        outline = vertices.map { |vertex| local(vertex.position, org, a1, a2) }
-        if aligned_bounds(outline)
-          work.record(:polygons)
-          return [outline]
-        end
+      outline = face.outer_loop.vertices.map { |vertex| local(vertex.position, org, a1, a2) }
+      corners = grid_outline_corners(outline)
+      if aligned_bounds(corners)
+        work.record(:polygons)
+        return [corners]
       end
     end
     mesh = face.mesh
@@ -291,8 +308,11 @@ module FaceTiles
     end
 
     full_area = (p1 - gap) * (p2 - gap)
-    min_area = mm(2.0)**2
-    cells.values.select { |cell| cell[:area] >= min_area }.each do |cell|
+    min_area = MIN_TILE_AREA_MM2 * mm(1.0)**2
+    kept = cells.values.select { |cell| cell[:area] >= min_area }
+    discarded = cells.length - kept.length
+    work.record(:discarded_cells, discarded) if discarded.positive?
+    kept.each do |cell|
       difference = (cell[:area] - full_area).abs
       cell[:clipped] = difference > min_area
       if frame[:adds].empty? && difference <= [full_area * 1e-9, mm(0.001)**2].max

@@ -61,6 +61,7 @@ module FaceTiles
   class DatumTool
     TIMER_DELAY = 0.025
     TIME_SLICE = 0.035
+    PICK_DATUM = '點一個放樣基準點（Esc 取消）'.freeze
 
     def initialize(request, opts)
       @request = request
@@ -77,7 +78,7 @@ module FaceTiles
       @changes = TileModelChanges.new
       @request.model.add_observer(@changes)
       StudioX4.modeling_tool_active(self, true)
-      Sketchup.status_text = '點一個放樣基準點（Esc 取消）'
+      Sketchup.status_text = PICK_DATUM
     end
 
     def deactivate(view)
@@ -140,6 +141,7 @@ module FaceTiles
     def getMenu(menu, *_args)
       if @datum && @phase == :picking
         menu.add_item('採用地板最長邊') { onReturn(@request.model.active_view) }
+        menu.add_item('重選放樣基準點') { reset_datum }
       end
       menu.add_item('取消面磁磚分割') { cancel }
     end
@@ -186,6 +188,18 @@ module FaceTiles
     end
 
     private
+
+    def reset_datum
+      return unless @active && !@suspended && @phase == :picking
+
+      @datum = nil
+      @ip = Sketchup::InputPoint.new
+      @ip2 = Sketchup::InputPoint.new
+      view = @request.model.active_view
+      view.tooltip = ''
+      Sketchup.status_text = PICK_DATUM
+      view.invalidate
+    end
 
     def after_callback(&block)
       fired = false

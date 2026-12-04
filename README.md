@@ -4,7 +4,7 @@
 
 ## 安裝
 
-1. 下載本批正式版的 `.rbz`。[面磁磚分割 v1.12.2](https://github.com/lynchcheng-Assistant01/studiox4-face-tiles/releases/tag/v1.12.2)
+1. 下載本批正式版的 `.rbz`。[面磁磚分割 v1.12.4](https://github.com/lynchcheng-Assistant01/studiox4-face-tiles/releases/tag/v1.12.4)
 2. 在 SketchUp 開啟「擴充功能管理員」，按「安裝擴充功能」並選取 `.rbz`。
 3. 儲存模型並重新開啟 SketchUp。在「擴充功能 → StudioX4 → Plugins」或工具列的 **面磁磚分割** 開啟外掛。
 
@@ -18,17 +18,17 @@ v1.10.1 另通過 Windows 模擬驗收，包括中文路徑安裝與升級、兩
 
 ## 在 SketchUp 裡安裝與更新
 
-v1.12.2 的 **擴充功能 → StudioX4 → Plugins** 和 **StudioX4 外掛目錄** 工具列圖示會開啟十款共用目錄，X4 Renderer 排第一。按 **檢查更新** 取得正式版號，再逐款選擇 **安裝** 或 **立即更新**。看到「已安裝，待重開」後，儲存模型、關閉並重新開啟 SketchUp。
+v1.12.4 的 **擴充功能 → StudioX4 → Plugins** 和 **StudioX4 外掛目錄** 工具列圖示會開啟十款共用目錄，X4 Renderer 排第一。按 **檢查更新** 取得正式版號，再逐款選擇 **安裝** 或 **立即更新**。看到「已安裝，待重開」後，儲存模型、關閉並重新開啟 SketchUp。
 
-第一次使用 X4 時，從本批正式發行任選一個 RBZ，用擴充功能管理員安裝並重開 SketchUp，就能從目錄補裝面磁磚或其他工具。[面磁磚分割 v1.12.2](https://github.com/lynchcheng-Assistant01/studiox4-face-tiles/releases/tag/v1.12.2) · [建模外掛組 v2026.12.3.2](https://github.com/lynchcheng-Assistant01/studiox4-sketchup-tools/releases/tag/v2026.12.3.2) · [X4 Renderer v3.11](https://github.com/lynchcheng-Assistant01/studiox4-render-downloads/releases/tag/v3.11)
+第一次使用 X4 時，從本批正式發行任選一個 RBZ，用擴充功能管理員安裝並重開 SketchUp，就能從目錄補裝面磁磚或其他工具。[面磁磚分割 v1.12.4](https://github.com/lynchcheng-Assistant01/studiox4-face-tiles/releases/tag/v1.12.4) · [建模外掛組 v2026.12.4](https://github.com/lynchcheng-Assistant01/studiox4-sketchup-tools/releases/tag/v2026.12.4) · [X4 Renderer v3.13](https://github.com/lynchcheng-Assistant01/studiox4-render-downloads/releases/tag/v3.13)
 
-本批以 macOS 的 SketchUp 2027.0.300 驗證共用目錄。Windows 以 Wine 的 Windows x64 Ruby 和 SketchUp API 模擬驗證，Windows 桌面版 SketchUp 尚未實機驗證。[十款清單與驗證範圍](https://github.com/lynchcheng-Assistant01/studiox4-sketchup-tools/blob/v2026.12.3.2/docs/unified-catalog.md)
+本批功能在 macOS SketchUp 2027.0.300 完成整合安裝、重開載入、工具列及模型回歸驗證。封裝 Ruby 程式以 SketchUp 2027 的 Ruby 及 Wine 中的 Windows x64 Ruby 核對語法。Windows 桌面操作待實機驗證。[十款清單與驗證範圍](https://github.com/lynchcheng-Assistant01/studiox4-sketchup-tools/blob/v2026.12.4/docs/unified-catalog.md)
 
 ## 使用
 
 1. 在同一個編輯層級選取地板及牆面。
-2. 開啟外掛並輸入磁磚模數、勾縫寬、磁磚厚與打底厚。以 600 mm 模數和 3 mm 勾縫為例，整磚是 597 mm。
-3. 點一下設定放樣點，再點第二點決定磚縫方向。可改按 Enter 或從右鍵選單採用地板最長邊。
+2. 開啟外掛並輸入磁磚模數、勾縫寬、磁磚厚與打底厚。數值預設以毫米計，也可輸入 `60cm` 或 `0.6m`。以 600 mm 模數和 3 mm 勾縫為例，整磚是 597 mm。同一台電腦重開 SketchUp 後，尺寸與排列會沿用上次確認的設定。
+3. 點一下設定放樣點，再點第二點決定磚縫方向。可改按 Enter 或從右鍵選單採用地板最長邊。第一點點錯時，從同一選單選「重選放樣基準點」。
 4. 準備期間按 Esc 可取消。完成後整批可用一次「復原」撤銷。
 
 快速測試可在新文件畫一個 2.4 × 1.8 公尺的矩形。用 600 × 600 mm 模數、3 mm 勾縫，從矩形角點沿長邊放樣，應生成 12 片。

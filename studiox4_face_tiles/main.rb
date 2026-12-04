@@ -23,6 +23,7 @@
 
 # ⚠ 一律用 Sketchup.require 且**不帶副檔名** —— Extension Warehouse 加密後檔案會變成
 #   .rbe，寫死 .rb 或用 require/require_relative 都會找不到檔。
+require 'json'
 Sketchup.require(File.join(File.dirname(__FILE__), 'studiox4_shared'))
 Sketchup.require(File.join(File.dirname(__FILE__), 'update_entry'))
 Sketchup.require(File.join(File.dirname(__FILE__), 'planning'))
@@ -35,8 +36,10 @@ module FaceTiles
   # 目的：打開檔案就知道是誰做的、用什麼參數做的。
   # 誠實話：這是**辨識與嚇阻**，不是防拷貝 —— Ruby 外掛是明碼，任何檢查都拿得掉。
   # 真正有用的是「戳印跟著幾何走」：屬性字典存在 .skp 裡，轉手、改名、重新群組都還在。
-  VERSION  = '1.12.2'
+  VERSION  = '1.12.4'
   TOOLNAME = 'X4面磁磚分割系統'
+  SETTINGS_SECTION = 'StudioX4.FaceTiles'.freeze
+  SETTINGS_KEY = 'LastSettings'.freeze
   # 作者／網址／版權／字典名一律取自共用層（studiox4_shared.rb），
   # 這樣以後新增的 StudioX4 外掛改一處就好。共用層沒載入時退回本地值。
   AUTHOR     = defined?(StudioX4::AUTHOR)     ? StudioX4::AUTHOR     : 'StudioX4 乘四建築師事務所'
@@ -50,10 +53,12 @@ module FaceTiles
   # 水平面判定放寬到 15°，讓「有洩水坡的浴室地板」仍當地板處理；
   # 座標系建在面自己的平面上（見 frame_for），所以斜面也會貼在斜面上。
   HORIZ_COS    = 0.966     # cos(15°)
+  SURFACE_LABELS = { floor: '地板', wall: '牆面', ceiling: '天花' }.freeze
   MIN_MOD_MM   = 20.0
   MAX_MOD_MM   = 3000.0
   MAX_GROUT_MM = 30.0
   MAX_T_MM     = 200.0
+  METRIC_UNITS_MM = { 'mm' => 1.0, 'cm' => 10.0, 'm' => 1000.0 }.freeze
   WARN_TILES   = 4000
 
   # 勾縫不做模型（空縫），所以沒有勾縫材質 —— 縫裡看到的就是打底
@@ -229,7 +234,7 @@ module FaceTiles
       a2  = unit(upward * a1)
       return { ok: false, why: '面幾何退化，無法建立座標系' } unless a2
       o   = datum.project_to_plane(face.plane)
-      { ok: true, kind: :floor, n: n, o: o, a1: a1, a2: a2,
+      { ok: true, kind: ctx[:role] == :ceiling ? :ceiling : :floor, n: n, o: o, a1: a1, a2: a2,
         p1: pu, p2: pv, off1: o1, off2: o2 }
     else
       # ---- 立面 ----
@@ -679,9 +684,15 @@ module FaceTiles
         skipped << [i + 1, frame[:why], face]
         next
       end
+      prior_discarded = work.counts[:discarded_cells]
       cells = tile_cells(face, frame, options, work)
       if cells.empty?
-        skipped << [i + 1, '裁切後沒有可生成的磁磚。', face]
+        reason = if work.counts[:discarded_cells] > prior_discarded
+                   "裁切後的碎格小於 #{MIN_TILE_AREA_MM2} mm²，請調整放樣。"
+                 else
+                   '裁切後沒有可生成的磁磚。'
+                 end
+        skipped << [i + 1, reason, face]
         next
       end
       if options[:corner] == :miter && frame[:corns].any?
@@ -703,6 +714,20 @@ module FaceTiles
       options: options, work: work.counts, tiles: tiles, source_geometry: source_geometry }
   rescue GenerationError => error
     { ok: false, msg: error.message }
+  end
+
+  def self.joined_edge_spans(edges, origin, axis)
+    intervals = edges.map do |edge|
+      [(edge.start.position - origin) % axis, (edge.end.position - origin) % axis].minmax
+    end
+    intervals.sort.each_with_object([]) do |(lower, upper), spans|
+      previous = spans.last
+      if previous && lower <= previous[1] + 1e-9
+        previous[1] = [previous[1], upper].max
+      else
+        spans << [lower, upper]
+      end
+    end
   end
 
   def self.prepare_corners(frames, neighbors, o, work)
@@ -754,22 +779,22 @@ module FaceTiles
           # 三種收法的磚都一樣：延伸到「對方打底的外表面」為止，露出自己的斷面；
           # 差別在角上放什麼（L 型角條／口字型收邊條／把外緣頂點推成 45°）。
           ext = o[:base_t]
-          qs2 = points[ib].map { |point| (point - gp) % ev }
-          smin2, smax2 = shared.flat_map { |e|
-            [(e.start.position - gp) % ev, (e.end.position - gp) % ev] }.minmax
-          qmin2 = [qs2.min, smin2].max
-          qmax2 = [qs2.max, smax2].min
-          adds << [[ c0,  c1,  c2, 0.0],
-                   [-c0, -c1, -c2, -ext],
-                   [ k0,  e1,  e2, qmin2],
-                   [-k0, -e1, -e2, -qmax2]]
           # 角落元件：打底填充與收邊條只由「主面」蓋一次（避免重複）；
           # 45° 角磚則兩面各蓋自己那一半 —— 蓋在同一個群組裡的話，中間那道 45° 面
           # 會變成內部面而看不見，等於沒有斜接。
           p0 = shared.first.start.position
-          rlo, rhi = shared.flat_map { |e|
-            [(e.start.position - p0) % ev, (e.end.position - p0) % ev] }.minmax
-          corns << { nb: gn, ev: ev, p0: p0, elo: rlo, ehi: rhi, main: !wins }
+          low, high = points[ib].map { |point| (point - p0) % ev }.minmax
+          shift = (p0 - gp) % ev
+          joined_edge_spans(shared, p0, ev).each do |lower, upper|
+            rlo, rhi = [lower, low].max, [upper, high].min
+            next unless rlo < rhi
+
+            adds << [[ c0,  c1,  c2, 0.0],
+                     [-c0, -c1, -c2, -ext],
+                     [ k0,  e1,  e2, rlo + shift],
+                     [-k0, -e1, -e2, -(rhi + shift)]]
+            corns << { nb: gn, ev: ev, p0: p0, elo: rlo, ehi: rhi, main: !wins }
+          end
           next
         end
 
@@ -825,9 +850,11 @@ module FaceTiles
 
     clipped = plan[:jobs].sum { |_, _, cells, _| cells.count { |cell| cell[:clipped] } }
     layout_m2 = plan[:jobs].sum { |_, _, cells, _| cells.sum { |cell| cell[:area] } } * 0.0254**2
+    surface_counts = plan[:jobs].each_with_object(Hash.new(0)) { |(_, frame, _, _), counts| counts[frame[:kind]] += 1 }
     stamp!(box, o)
     box.set_attribute(STAMP_DICT, 'tile_count', plan[:tiles])
     box.set_attribute(STAMP_DICT, 'cut_count', clipped)
+    box.set_attribute(STAMP_DICT, 'discarded_cut_count', plan[:work].fetch(:discarded_cells, 0))
     box.set_attribute(STAMP_DICT, 'layout_m2', layout_m2)
     if StudioX4.respond_to?(:stamp_model!)
       StudioX4.stamp_model!(model, TOOLNAME, VERSION)
@@ -838,7 +865,7 @@ module FaceTiles
     raise GenerationError, 'SketchUp 未能提交貼磚操作。' unless committed
 
     { ok: true, faces: plan[:jobs].length, skipped: plan[:skipped], tiles: plan[:tiles],
-      clipped: clipped, layout_m2: layout_m2,
+      clipped: clipped, layout_m2: layout_m2, surface_counts: surface_counts,
       fails: [], notes: plan[:notes], group: box, ffl: plan[:ffl], work: plan[:work],
       tile_size: [o[:mod_u_mm] - o[:grout_mm], o[:mod_v_mm] - o[:grout_mm]] }
   rescue StandardError => error
@@ -868,17 +895,24 @@ module FaceTiles
     request.model.remove_observer(observer) if observer
   end
 
+  def self.dimension_mm(raw)
+    return Float(raw) unless raw.is_a?(String)
+
+    value = raw.unicode_normalize(:nfkc).strip
+    suffix = /\A(.+?)\s*(mm|cm|m)\z/i.match(value)
+    return Float(value) unless suffix
+
+    Float(suffix[1]) * METRIC_UNITS_MM.fetch(suffix[2].downcase)
+  rescue ArgumentError, TypeError, EncodingError
+    nil
+  end
+
   def self.sanitize(opts)
     adjustments = []
     cl = lambda do |key, label, lo, hi|
-      raw = opts.fetch(key, 0)
-      number = begin
-        Float(raw)
-      rescue ArgumentError, TypeError
-        nil
-      end
+      number = dimension_mm(opts.fetch(key, 0))
       unless number && number.finite?
-        raise GenerationError, "#{label}必須填寫以 mm 為單位的數值。"
+        raise GenerationError, "#{label}請輸入數值，可使用 mm、cm 或 m。"
       end
 
       value = number.clamp(lo, hi)
@@ -904,16 +938,23 @@ module FaceTiles
   def self.auto_dir(faces, work = nil)
     fl = faces.select { |f| f.normal.z.abs > HORIZ_COS }
     pool = fl.empty? ? faces : fl
-    best = nil; blen = -1
+    best = nil
+    best_rank = nil
     pool.each do |f|
       f.outer_loop.edges.each do |e|
         work.record(:axes) if work
-        d = e.end.position - e.start.position
-        d = Geom::Vector3d.new(d.x, d.y, 0)
-        next if d.length.to_f < 1e-6
-        if d.length.to_f > blen
-          blen = d.length.to_f; best = d
-        end
+        edge = e.end.position - e.start.position
+        x, y = edge.x, edge.y
+        length = Math.hypot(x, y)
+        next if length < 1e-6
+
+        # Normalize the direction and resolve equal lengths independently of loop order.
+        x, y = -x, -y if (x.abs < 1e-9 ? y : x).negative?
+        rank = [length.round(9), (x.abs / length).round(9), (y / length).round(9)]
+        next if best_rank && (rank <=> best_rank) <= 0
+
+        best_rank = rank
+        best = Geom::Vector3d.new(x, y, 0)
       end
     end
     best || Geom::Vector3d.new(1, 0, 0)
@@ -921,37 +962,70 @@ module FaceTiles
 
   def self.report_result(r, model)
     return if r[:cancelled]
-    unless r[:ok]
-      StudioX4.say_error(TOOLNAME, r[:msg])
-      return
-    end
-    # 把「無法對齊」的面選起來，使用者才知道是哪幾面（只報第幾個面沒人對得上）
-    sk = r[:skipped].map { |a| a[2] }.compact.select(&:valid?)
+
+    sk = Array(r[:skipped]).map { |entry| entry[2] }.compact
+    sk.select! { |face| face.valid? && face.parent == model.active_entities.parent }
     unless sk.empty?
       sel = model.selection
       sel.clear
       sel.add(sk)
     end
-    UI.messagebox(completion_text(r))
+    if r[:ok]
+      UI.messagebox(completion_text(r.merge(highlighted_skipped: sk.length)))
+    else
+      message = r[:msg].to_s
+      message += "\n\n已選取 #{sk.length} 個面供檢查。" unless sk.empty?
+      StudioX4.say_error(TOOLNAME, message)
+    end
   end
 
   def self.completion_text(r)
+    surfaces = SURFACE_LABELS.each_with_object([]) do |(kind, label), parts|
+      count = r.fetch(:surface_counts, {}).fetch(kind, 0)
+      parts << "#{label} #{count} 面" if count.positive?
+    end
+    breakdown = "（#{surfaces.join('、')}）" unless surfaces.empty?
     msg = "完成\n\n" \
-          "貼磚面數：#{r[:faces]}\n" \
+          "貼磚面數：#{r[:faces]}#{breakdown}\n" \
           "磁磚 #{r[:tiles]} 片（整磚 #{r[:tiles] - r[:clipped]} 片，裁切 #{r[:clipped]} 片）\n" \
           "整磚尺寸 #{r[:tile_size][0].round(1)}×#{r[:tile_size][1].round(1)} mm\n" \
           "放樣淨面積 #{format('%.3f', r[:layout_m2])} m²（扣磚縫）\n" \
-          "選取整個磁磚群組即可套用材質。\n" \
-          "最低完成面基準 Z = #{to_mm(r[:ffl]).round(1)} mm"
+          '選取整個磁磚群組即可套用材質。'
+    msg += "\n最低完成面基準 Z = #{to_mm(r[:ffl]).round(1)} mm" if r[:ffl]
+    discarded = r.fetch(:work, {}).fetch(:discarded_cells, 0)
+    msg += "\n小於 #{MIN_TILE_AREA_MM2} mm² 的裁切略過 #{discarded} 格。" if discarded.positive?
     r[:notes].to_a.each { |t| msg += "\nⓘ #{t}\n" }
     unless r[:skipped].empty?
-      msg += "\n\n有 #{r[:skipped].length} 個面未貼磚，已選取供檢查。\n"
+      highlighted = r.fetch(:highlighted_skipped, 0)
+      msg += "\n\n有 #{r[:skipped].length} 個面未貼磚。"
+      msg += "已選取 #{highlighted} 個面供檢查。" if highlighted.positive?
+      msg += "\n"
       r[:skipped].first(12).each { |a| msg += "　・第 #{a[0]} 個面　#{a[1]}\n" }
     end
     msg
   end
 
   # ============================ 選單 ============================
+  def self.saved_prompt_settings(defaults, choices)
+    saved = JSON.parse(Sketchup.read_default(SETTINGS_SECTION, SETTINGS_KEY, ''), symbolize_names: true)
+    return defaults unless saved.is_a?(Hash)
+
+    restored = defaults.merge(saved.slice(*defaults.keys))
+    choices.each do |key, values|
+      restored[key] = defaults[key] unless values.include?(restored[key])
+    end
+    sanitize(restored)[:adjustments].empty? ? restored : defaults
+  rescue JSON::ParserError, GenerationError, ArgumentError, TypeError
+    defaults
+  end
+
+  def self.remember_prompt_settings(settings)
+    @last = settings
+    Sketchup.write_default(SETTINGS_SECTION, SETTINGS_KEY, JSON.generate(settings))
+  rescue StandardError => error
+    dbg(error.message)
+  end
+
   def self.prompt
     model = Sketchup.active_model
     faces = model ? model.selection.grep(Sketchup::Face) : []
@@ -960,24 +1034,23 @@ module FaceTiles
       UI.messagebox(problem)
       return
     end
-    clist = CORNER_MODES.map { |_, lbl| lbl }
-    blist = BOND_MODES.map { |_, _, lbl| lbl }
-    hlist = HORIZONTAL_MODES.map(&:last)
-    d = @last || { mod_u: 600.0, mod_v: 600.0, grout: 3.0, tile_t: 10.0, base_t: 20.0,
-                   mode: '對縫（縫交點落在放樣點）', bond: blist.first, corner: clist.first }
+    choices = { mode: ['對縫（縫交點落在放樣點）', '對心（磚中心落在放樣點）'],
+                bond: BOND_MODES.map(&:last), corner: CORNER_MODES.map(&:last), horizontal: HORIZONTAL_MODES.map(&:last) }
+    initial = { mod_u: 600.0, mod_v: 600.0, grout: 3.0, tile_t: 10.0, base_t: 20.0 }.merge(choices.transform_values(&:first))
+    d = @last || saved_prompt_settings(initial, choices)
     size_keys = %i[mod_u mod_v grout tile_t base_t]
-    fields = size_keys + %i[mode bond corner horizontal]
+    fields = size_keys + choices.keys
     labels = ['磁磚模數 寬 (mm)', '磁磚模數 長 (mm)', '勾縫寬 (mm)', '磁磚厚 (mm)', '打底厚 (mm)',
               '放樣點語意', '排列方式', '凸角（外角）收法', '水平面鋪貼方向']
-    lists = ['', '', '', '', '', '對縫（縫交點落在放樣點）|對心（磚中心落在放樣點）',
-             blist.join('|'), clist.join('|'), hlist.join('|')]
+    lists = Array.new(size_keys.length, '') + choices.values.map { |values| values.join('|') }
     title = StudioX4.title(TOOLNAME, VERSION, "已選 #{faces.length} 個面")
     loop do
       if (problem = request.problem)
         StudioX4.say_error(TOOLNAME, problem)
         return
       end
-      defaults = d.merge(horizontal: d[:horizontal] || hlist.first)
+      defaults = d.merge(horizontal: d[:horizontal] || choices[:horizontal].first)
+      size_keys.each { |key| defaults[key] = defaults[key].to_s }
       res = UI.inputbox(labels, defaults.values_at(*fields), lists, title)
       return unless res
       if (problem = request.problem)
@@ -1000,9 +1073,13 @@ module FaceTiles
       if normalized[:adjustments].any?
         message = (normalized[:adjustments] + ['採用以上尺寸繼續放樣？', '按「取消」返回修改尺寸。']).join("\n")
         next if UI.messagebox(message, MB_OKCANCEL) == IDCANCEL
+        if (problem = request.problem)
+          StudioX4.say_error(TOOLNAME, problem)
+          return
+        end
       end
       size_keys.each { |key| opts[key] = d[key] = normalized.fetch(:"#{key}_mm") }
-      @last = d
+      remember_prompt_settings(d)
       model.select_tool(DatumTool.new(request, opts))
       return
     end
