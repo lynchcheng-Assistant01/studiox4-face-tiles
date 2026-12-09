@@ -16,10 +16,8 @@
 #   * 打底 20mm（整面一塊）＋ 磁磚 10mm（逐片），兩者皆可調。
 #   * 牆的垂直方向從完成面地板往上起算。
 #
-# 對縫的硬限制（幾何，不是程式做不到）
-#   地板縫線以間距 p 切過牆底線時，落點間距是 p / |cosθ|（θ＝牆與網格軸夾角）。
-#   θ=0° → 間距 p，完美對縫；θ=45° → 間距 1.414p，永遠對不上。
-#   ⇒ 只有「牆底線平行於網格某一軸」才對得到。其餘一律列入警訊，不硬畫。
+# 牆的長邊可獨立水平或垂直。標準模數一致時延續所有地坪垂直接縫，
+# 不同模數或斜交時使用實際地坪接縫作共同基準點。
 
 # ⚠ 一律用 Sketchup.require 且**不帶副檔名** —— Extension Warehouse 加密後檔案會變成
 #   .rbe，寫死 .rb 或用 require/require_relative 都會找不到檔。
@@ -36,7 +34,7 @@ module FaceTiles
   # 目的：打開檔案就知道是誰做的、用什麼參數做的。
   # 誠實話：這是**辨識與嚇阻**，不是防拷貝 —— Ruby 外掛是明碼，任何檢查都拿得掉。
   # 真正有用的是「戳印跟著幾何走」：屬性字典存在 .skp 裡，轉手、改名、重新群組都還在。
-  VERSION  = '1.12.4'
+  VERSION  = '1.13.0'
   TOOLNAME = 'X4面磁磚分割系統'
   SETTINGS_SECTION = 'StudioX4.FaceTiles'.freeze
   SETTINGS_KEY = 'LastSettings'.freeze
@@ -47,13 +45,13 @@ module FaceTiles
   COPYRIGHT  = defined?(StudioX4::COPYRIGHT)  ? StudioX4::COPYRIGHT  : '© 2026 StudioX4'
   STAMP_DICT = defined?(StudioX4::STAMP_DICT) ? StudioX4::STAMP_DICT : 'StudioX4'
 
-  # 平行容差：1-|cos θ|。舊值 0.002 ≈ 3.6°，太鬆 —— 「幾乎平行」的牆會被硬吸到網格軸，
-  # 產生「看起來對齊、其實磚面脫離牆面」的假貨，比直接跳過危險。收緊到 ≈0.26°。
-  PAR_TOL      = 1.0e-5
   # 水平面判定放寬到 15°，讓「有洩水坡的浴室地板」仍當地板處理；
   # 座標系建在面自己的平面上（見 frame_for），所以斜面也會貼在斜面上。
   HORIZ_COS    = 0.966     # cos(15°)
   SURFACE_LABELS = { floor: '地板', wall: '牆面', ceiling: '天花' }.freeze
+  WALL_ORIENTATIONS = [[:horizontal, '水平（長邊橫放）'], [:vertical, '垂直（長邊直放）']].freeze
+  SIZE_FIELDS = { mod_u: '磁磚模數 寬 (cm)', mod_v: '磁磚模數 長 (cm)', grout: '勾縫寬 (cm)',
+                  tile_t: '磁磚厚 (cm)', base_t: '打底厚 (cm)' }.freeze
   MIN_MOD_MM   = 20.0
   MAX_MOD_MM   = 3000.0
   MAX_GROUT_MM = 30.0
@@ -84,7 +82,7 @@ module FaceTiles
 
   # 凸角（外角）的收法 —— Lynch 指定的三種實務做法
   CORNER_MODES = [
-    [:butt,  '鳩尾接＋L型角條（兩邊露磚斷面，料厚 2mm、突出磚面 5mm）'],
+    [:butt,  '鳩尾接＋L型角條（兩邊露磚斷面，料厚 0.2 cm、突出磚面 0.5 cm）'],
     [:trim,  '收邊條（口字型，斷面＝磚厚見方，兩面的磚撞上去）'],
     [:miter, '45° 對接（兩面的磚各切 45，在角上合成尖角）']
   ]
@@ -110,6 +108,7 @@ module FaceTiles
       h['corner']     = o[:corner].to_s
       h['datum_mode'] = o[:mode].to_s
       h['horizontal'] = o[:horizontal].to_s
+      h['wall_orientation'] = o[:wall_orientation].to_s
     end
     h
   end
@@ -160,6 +159,7 @@ module FaceTiles
   # ============================ 小工具 ============================
   def self.mm(v); v.to_f.mm; end
   def self.to_mm(len); len.to_f / 1.mm; end
+  def self.cm_text(millimetres); format('%.12g', millimetres.to_f / 10.0); end
 
   def self.material(model, key)
     name, rgb = MAT[key]
@@ -240,15 +240,9 @@ module FaceTiles
       # ---- 立面 ----
       w = unit(z * n0)                          # 牆底線方向（水平、在牆面內）
       return { ok: false, why: '面法向異常' } unless w
-      du = (w % u).abs; dv = (w % v).abs
-      if (1.0 - du) < PAR_TOL
-        ph = pu; oh = o1; base = u; pvt = pv
-      elsif (1.0 - dv) < PAR_TOL
-        ph = pv; oh = o2; base = v; pvt = pu
-      else
-        ang = Math.acos([[du, 1.0].min, 0.0].max) * 180.0 / Math::PI
-        return { ok: false, why: format('牆面與網格夾角 %.2f°，磚縫無法對齊地板', [ang, 90 - ang].min) }
-      end
+      base = (w % u).abs >= (w % v).abs ? u : v
+      short, long = [pu, pv].minmax
+      ph, pvt = ctx[:wall_orientation] == :vertical ? [short, long] : [long, short]
       # 厚度方向：以地板輪廓判室內側（權威）；判不出來才退回「朝放樣點那一側」。
       # 不信任面的法向朝向（畫圖翻面極常見），也不能只信放樣點（柱子的側面會判反）。
       cen = face.bounds.center
@@ -265,7 +259,7 @@ module FaceTiles
       o0  = datum.project_to_plane(face.plane)
       o   = a2.z.abs > 1e-9 ? o0.offset(a2, (ffl - o0.z.to_f) / a2.z) : o0
       { ok: true, kind: :wall, n: n, o: o, a1: a1, a2: a2,
-        p1: ph, p2: pvt, off1: (sgn > 0 ? oh : -oh), off2: 0.0 }
+        p1: ph, p2: pvt, off1: (o1.zero? ? 0.0 : -ph * 0.5), off2: 0.0 }
     end
   end
 
@@ -675,7 +669,6 @@ module FaceTiles
     return { ok: false, msg: '兩點重合或方向垂直，無法決定磚縫方向。' } unless direction
     frames, ffl, notes = face_frames(faces, datum, direction, options, neighbors, work)
     notes.concat(options[:adjustments])
-    prepare_corners(frames, neighbors, options, work)
 
     skipped = []
     jobs = []
@@ -688,7 +681,7 @@ module FaceTiles
       cells = tile_cells(face, frame, options, work)
       if cells.empty?
         reason = if work.counts[:discarded_cells] > prior_discarded
-                   "裁切後的碎格小於 #{MIN_TILE_AREA_MM2} mm²，請調整放樣。"
+                   "裁切後的碎格小於 #{MIN_TILE_AREA_MM2 / 100.0} cm²，請調整放樣。"
                  else
                    '裁切後沒有可生成的磁磚。'
                  end
@@ -838,7 +831,7 @@ module FaceTiles
 
     box = model.active_entities.add_group
     bond = o[:bond] == :stack ? '' : " #{o[:bond_label].to_s[/錯縫 \S+/] || o[:bond]}"
-    box.name = StudioX4.gname('磁磚分割', "#{o[:mod_u_mm].round}×#{o[:mod_v_mm].round}#{bond}")
+    box.name = StudioX4.gname('磁磚分割', "#{cm_text(o[:mod_u_mm])}×#{cm_text(o[:mod_v_mm])} cm#{bond}")
     ents = box.entities
     plan[:jobs].each do |face, frame, cells, index|
       begin
@@ -895,28 +888,28 @@ module FaceTiles
     request.model.remove_observer(observer) if observer
   end
 
-  def self.dimension_mm(raw)
-    return Float(raw) unless raw.is_a?(String)
+  def self.dimension_mm(raw, default_unit: 'mm')
+    return Float(raw) * METRIC_UNITS_MM.fetch(default_unit) unless raw.is_a?(String)
 
     value = raw.unicode_normalize(:nfkc).strip
     suffix = /\A(.+?)\s*(mm|cm|m)\z/i.match(value)
-    return Float(value) unless suffix
+    return Float(value) * METRIC_UNITS_MM.fetch(default_unit) unless suffix
 
     Float(suffix[1]) * METRIC_UNITS_MM.fetch(suffix[2].downcase)
   rescue ArgumentError, TypeError, EncodingError
     nil
   end
 
-  def self.sanitize(opts)
+  def self.sanitize(opts, default_unit = 'mm')
     adjustments = []
     cl = lambda do |key, label, lo, hi|
-      number = dimension_mm(opts.fetch(key, 0))
+      number = dimension_mm(opts.fetch(key, 0), default_unit: default_unit)
       unless number && number.finite?
-        raise GenerationError, "#{label}請輸入數值，可使用 mm、cm 或 m。"
+        raise GenerationError, "#{label}請輸入數值，可使用 cm、mm 或 m。"
       end
 
       value = number.clamp(lo, hi)
-      adjustments << "#{label}由 #{number.round(3)} 調整為 #{value.round(3)} mm。" if value != number
+      adjustments << "#{label}由 #{cm_text(number)} 調整為 #{cm_text(value)} cm。" if value != number
       value
     end
     mu = cl.call(:mod_u, '模數寬', MIN_MOD_MM, MAX_MOD_MM)
@@ -931,6 +924,7 @@ module FaceTiles
     horizontal = HORIZONTAL_MODES.any? { |k, _| k == opts[:horizontal] } ? opts[:horizontal] : :auto
     { mod_u: mm(mu), mod_v: mm(mv), grout: mm(g), tile_t: mm(tt), base_t: mm(bt),
       adjustments: adjustments, mode: (opts[:mode] || :joint), corner: cn, horizontal: horizontal,
+      wall_orientation: opts[:wall_orientation] == :vertical ? :vertical : :horizontal,
       bond: bd[0], bond_frac: bd[1], bond_label: bd[2],
       mod_u_mm: mu, mod_v_mm: mv, grout_mm: g, tile_t_mm: tt, base_t_mm: bt }
   end
@@ -988,12 +982,12 @@ module FaceTiles
     msg = "完成\n\n" \
           "貼磚面數：#{r[:faces]}#{breakdown}\n" \
           "磁磚 #{r[:tiles]} 片（整磚 #{r[:tiles] - r[:clipped]} 片，裁切 #{r[:clipped]} 片）\n" \
-          "整磚尺寸 #{r[:tile_size][0].round(1)}×#{r[:tile_size][1].round(1)} mm\n" \
+          "整磚尺寸 #{r[:tile_size].map { |length| cm_text(length) }.join('×')} cm\n" \
           "放樣淨面積 #{format('%.3f', r[:layout_m2])} m²（扣磚縫）\n" \
           '選取整個磁磚群組即可套用材質。'
-    msg += "\n最低完成面基準 Z = #{to_mm(r[:ffl]).round(1)} mm" if r[:ffl]
+    msg += "\n最低完成面基準 Z = #{cm_text(to_mm(r[:ffl]).round(3))} cm" if r[:ffl]
     discarded = r.fetch(:work, {}).fetch(:discarded_cells, 0)
-    msg += "\n小於 #{MIN_TILE_AREA_MM2} mm² 的裁切略過 #{discarded} 格。" if discarded.positive?
+    msg += "\n小於 #{MIN_TILE_AREA_MM2 / 100.0} cm² 的裁切略過 #{discarded} 格。" if discarded.positive?
     r[:notes].to_a.each { |t| msg += "\nⓘ #{t}\n" }
     unless r[:skipped].empty?
       highlighted = r.fetch(:highlighted_skipped, 0)
@@ -1035,37 +1029,38 @@ module FaceTiles
       return
     end
     choices = { mode: ['對縫（縫交點落在放樣點）', '對心（磚中心落在放樣點）'],
-                bond: BOND_MODES.map(&:last), corner: CORNER_MODES.map(&:last), horizontal: HORIZONTAL_MODES.map(&:last) }
+                bond: BOND_MODES.map(&:last), corner: CORNER_MODES.map(&:last),
+                horizontal: HORIZONTAL_MODES.map(&:last), wall_orientation: WALL_ORIENTATIONS.map(&:last) }
     initial = { mod_u: 600.0, mod_v: 600.0, grout: 3.0, tile_t: 10.0, base_t: 20.0 }.merge(choices.transform_values(&:first))
-    d = @last || saved_prompt_settings(initial, choices)
-    size_keys = %i[mod_u mod_v grout tile_t base_t]
+    saved = initial.merge(@last || saved_prompt_settings(initial, choices))
+    size_keys = SIZE_FIELDS.keys
     fields = size_keys + choices.keys
-    labels = ['磁磚模數 寬 (mm)', '磁磚模數 長 (mm)', '勾縫寬 (mm)', '磁磚厚 (mm)', '打底厚 (mm)',
-              '放樣點語意', '排列方式', '凸角（外角）收法', '水平面鋪貼方向']
+    labels = SIZE_FIELDS.values + ['放樣點語意', '排列方式', '凸角（外角）收法', '水平面用途', '牆磚方向']
     lists = Array.new(size_keys.length, '') + choices.values.map { |values| values.join('|') }
+    draft = saved.merge(saved.slice(*size_keys).transform_values { |value| cm_text(value) })
     title = StudioX4.title(TOOLNAME, VERSION, "已選 #{faces.length} 個面")
     loop do
       if (problem = request.problem)
         StudioX4.say_error(TOOLNAME, problem)
         return
       end
-      defaults = d.merge(horizontal: d[:horizontal] || choices[:horizontal].first)
-      size_keys.each { |key| defaults[key] = defaults[key].to_s }
-      res = UI.inputbox(labels, defaults.values_at(*fields), lists, title)
+      res = UI.inputbox(labels, draft.values_at(*fields), lists, title)
       return unless res
       if (problem = request.problem)
         StudioX4.say_error(TOOLNAME, problem)
         return
       end
 
-      d = fields.zip(res).to_h
-      bkey = (BOND_MODES.find { |_, _, label| label == d[:bond].to_s } || BOND_MODES.first).first
-      ckey = (CORNER_MODES.find { |_, label| label == d[:corner].to_s } || CORNER_MODES.first).first
-      hkey = (HORIZONTAL_MODES.find { |_, label| label == d[:horizontal].to_s } || HORIZONTAL_MODES.first).first
-      opts = d.merge(mode: d[:mode].to_s.start_with?('對心') ? :center : :joint,
-                     bond: bkey, corner: ckey, horizontal: hkey)
+      draft = fields.zip(res).to_h
+      bkey = (BOND_MODES.find { |_, _, label| label == draft[:bond].to_s } || BOND_MODES.first).first
+      ckey = (CORNER_MODES.find { |_, label| label == draft[:corner].to_s } || CORNER_MODES.first).first
+      hkey = (HORIZONTAL_MODES.find { |_, label| label == draft[:horizontal].to_s } || HORIZONTAL_MODES.first).first
+      wkey = (WALL_ORIENTATIONS.find { |_, label| label == draft[:wall_orientation].to_s } || WALL_ORIENTATIONS.first).first
+      opts = draft.merge(mode: draft[:mode].to_s.start_with?('對心') ? :center : :joint,
+                         bond: bkey, corner: ckey, horizontal: hkey, wall_orientation: wkey)
+
       begin
-        normalized = sanitize(opts)
+        normalized = sanitize(opts, 'cm')
       rescue GenerationError => error
         StudioX4.say_error(TOOLNAME, error.message)
         next
@@ -1078,8 +1073,8 @@ module FaceTiles
           return
         end
       end
-      size_keys.each { |key| opts[key] = d[key] = normalized.fetch(:"#{key}_mm") }
-      remember_prompt_settings(d)
+      size_keys.each { |key| opts[key] = draft[key] = normalized.fetch(:"#{key}_mm") }
+      remember_prompt_settings(draft)
       model.select_tool(DatumTool.new(request, opts))
       return
     end
@@ -1091,8 +1086,10 @@ module FaceTiles
     command = UI::Command.new(label, &action)
     command.tooltip = '面磁磚分割'
     command.status_bar_text = '選取牆面與地坪，依磁磚模數生成可對縫的立體磁磚。'
-    command.small_icon = File.join(__dir__, 'icons', 'tiles_24.png')
-    command.large_icon = File.join(__dir__, 'icons', 'tiles_32.png')
+    icon_path = File.join(__dir__, 'icons', 'tiles.svg')
+    vector = icon_path if Sketchup.version.to_i >= 27 && File.file?(icon_path)
+    command.small_icon = vector || File.join(__dir__, 'icons', 'tiles_24.png')
+    command.large_icon = vector || File.join(__dir__, 'icons', 'tiles_32.png')
     StudioX4.register_plugin_action('face_tiles', 'launch', label, &action)
 
     @toolbar = UI::Toolbar.new(TOOLNAME)

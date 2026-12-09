@@ -20,3 +20,4 @@ GitHub 的下載檔名為 `studiox4-face-tiles-<發行標籤>.rbz`。下表列�
 | `v1.12.0` | `studiox4-face-tiles-v1.12.0.rbz` | 更新中心列出四款，未安裝項目可由使用者逐款點選安裝 |
 | `v1.12.2` | `studiox4-face-tiles-v1.12.2.rbz` | 從 StudioX4 Plugins 啟動、安裝和更新 |
 | `v1.12.4` | `studiox4-face-tiles-v1.12.4.rbz` | 公制尺寸輸入、放樣重選、分段矩形與凸角收邊 |
+| `v1.13.0` | `studiox4-face-tiles-v1.13.0.rbz` | 公分輸入、獨立牆磚方向與可見地坪接縫、主控台批次安裝 |

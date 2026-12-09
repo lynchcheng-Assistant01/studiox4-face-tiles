@@ -155,21 +155,216 @@ module FaceTiles
             off_u: -center * opts[:mod_u], off_v: -center * opts[:mod_v], work: work }
     frames = faces.each_with_index.map do |face, i|
       if horizontal[i]
-        next [face, frame_for(face, ctx.merge(role: roles[i]))]
+        [face, frame_for(face, ctx.merge(role: roles[i]))]
+      else
+        local_level, local_floors = levels[i]
+        wall_context = ctx.merge(role: :wall, ffl: local_level + thickness,
+                                 wall_orientation: opts[:wall_orientation],
+                                 floorface: local_floors.map { |j| faces[j] })
+        [face, frame_for(face, wall_context)]
       end
-      local_level, local_floors = levels[i]
-      frame = frame_for(face, ctx.merge(role: roles[i], ffl: local_level + thickness,
-                                       floorface: local_floors.map { |j| faces[j] }))
-      [face, frame]
     end
+    # Set the wall phase only after establishing which portion of each floor
+    # edge and first wall row is still visible past both corners.
+    prepare_corners(frames, neighbors, opts, work)
+    seam_seeds = []
+    levels.each_with_index do |level, i|
+      frame = frames[i][1]
+      next unless level && frame[:ok]
+
+      floor_ids_at_wall = level[1]
+      candidates = floor_ids_at_wall.flat_map do |j|
+        Array(neighbors[i][j]).filter_map do |edge|
+          floor = frames[j][1]
+          next unless floor[:ok]
+
+          work.record(:classifications, 1 + floor[:boxes].length + frame[:boxes].length)
+          wall_seam(frame, floor, edge.start.position, edge.end.position, thickness + opts[:grout], opts[:bond_frac],
+                    grout: opts[:grout])
+        end
+      end
+      if (match = candidates.min_by { |seam| [seam[:full] ? 0 : 1, seam[:distance], seam[:offset]] })
+        frame[:off1] = match[:offset]
+        frame[:alignment] = match[:full] ? :full : :shared
+        seam_seeds << [i, match[:full] ? 0 : 1, match[:distance]]
+      elsif floor_ids_at_wall.any? { |j| neighbors[i].key?(j) }
+        frame[:alignment] = :missing
+      end
+    end
+    inherit_wall_seams(frames, neighbors, seam_seeds)
     notes = []
     if floor_ids.empty? && roles.include?(:wall)
       notes << '未選取地板，相連的牆面以該區最低點計算完成面高度。'
     elsif floor_ids.map { |i| (to_mm(bounds[i][0]) * 10).round }.uniq.length > 1
       notes << '偵測到多個地板標高，牆磚依相鄰地板的完成面起算。'
     end
+    shared = frames.count { |_, frame| frame[:alignment] == :shared }
+    missing = frames.count { |_, frame| frame[:alignment] == :missing }
+    continuous = frames.count { |_, frame| frame[:alignment] == :continuous }
+    notes << "#{shared} 面牆以一條地坪接縫起排。受模數或夾角影響，其餘接縫不一定重合。" if shared.positive?
+    notes << "#{missing} 面牆與地坪的共邊上沒有可用接縫，改用放樣點起排。" if missing.positive?
+    notes << "#{continuous} 面牆沿用同平面的相連牆磚縫，地坪的接縫可能不同。" if continuous.positive?
     finished_floor = slab + thickness unless roles.all? { |role| role == :ceiling }
     [frames, finished_floor, notes]
+  end
+
+  def self.inherit_wall_seams(frames, neighbors, seeds)
+    visited = {}
+    seeds.sort_by { |index, priority, distance| [priority, distance, index] }.each do |index, _, _|
+      next if visited[index]
+
+      seed = frames[index][1]
+      queue = [index]
+      visited[index] = true
+      queue.each do |wall|
+        neighbors[wall].each_key do |other|
+          next if visited[other]
+
+          frame = frames[other][1]
+          next unless frame[:ok] && frame[:kind] == :wall
+          next if (frame[:o].z - seed[:o].z).abs > mm(0.01)
+          next if (frame[:n] % seed[:n]).abs < 1.0 - 1e-9
+          next if ((frame[:o] - seed[:o]) % seed[:n]).abs > mm(0.01)
+
+          # Keep the grid continuous along coplanar wall pieces, including
+          # faces above openings that have no direct floor edge.
+          shift = (seed[:o] - frame[:o]) % frame[:a1]
+          offset = (shift + seed[:off1] * (seed[:a1] % frame[:a1])) % frame[:p1]
+          difference = (offset - frame[:off1]) % frame[:p1]
+          same_phase = [difference, frame[:p1] - difference].min <= mm(0.02)
+          frame[:alignment] = :continuous if frame[:alignment] && !same_phase
+          frame[:off1] = offset
+          visited[other] = true
+          queue << other
+        end
+      end
+    end
+  end
+
+  # Use the last visible floor row at the finished wall edge. In a staggered
+  # floor this can have a different column phase from the unfinished slab edge.
+  def self.wall_seam(wall, floor, start, finish, setback, bond, grout: 0.0)
+    direction = wall[:a1]
+    along = (start - wall[:o]) % direction
+    span = (finish - start) % direction
+    return if span.abs <= mm(0.01)
+
+    floor_axes = floor.values_at(:o, :a1, :a2)
+    sx, sy = local(start.offset(wall[:n], setback), *floor_axes)
+    ex, ey = local(finish.offset(wall[:n], setback), *floor_axes)
+    dx = ex - sx
+    dy = ey - sy
+    inset = mm(0.01)
+    half_grout = grout * 0.5
+    wall_foot = half_grout + inset
+    inward_s = wall[:n] % floor[:a1]
+    inward_t = wall[:n] % floor[:a2]
+    sx += inset * inward_s
+    sy += inset * inward_t
+    if grout.positive? && dy.abs <= mm(0.05) && inward_t.abs > 1e-9
+      # If the entire retained edge is inside transverse grout, the nearest
+      # actual row is across that grout in the direction into the room.
+      pitch, phase = floor.values_at(:p2, :off2)
+      signed = (sy - phase + pitch * 0.5) % pitch - pitch * 0.5
+      low, high = [signed, signed + dy].minmax
+      if low >= -half_grout && high <= half_grout
+        advance = inward_t.positive? ? (wall_foot - low) / inward_t : (-wall_foot - high) / inward_t
+        sx += advance * inward_s
+        sy += advance * inward_t
+      end
+    end
+    floors = clipped_joint_ranges(floor[:boxes], [sx, sy], [dx, dy])
+    walls = clipped_joint_ranges(wall[:boxes], [along, wall_foot], [span, 0.0])
+    joint_margin = wall_foot / span.abs
+    ranges = open_joint_ranges(floors + walls, joint_margin)
+    target = (-along / span).clamp(0.0, 1.0)
+    positions = ranges.flat_map do |low, high|
+      joints_for_range(floor, wall[:p1] / span.abs, sx, sy, dx, dy, bond, target.clamp(low, high), low, high, half_grout)
+    end
+    ratio, full = positions.min_by { |value, repeat| [repeat ? 0 : 1, (target - value).abs, along + span * value] }
+    return unless ratio
+
+    offset = along + span * ratio
+    { offset: offset % wall[:p1], full: full, distance: offset.abs }
+  end
+
+  def self.clipped_joint_ranges(boxes, start, step)
+    Array(boxes).filter_map do |box|
+      low, high = 0.0, 1.0
+      box.each do |c0, c1, c2, k|
+        value = c0 + c1 * start[0] + c2 * start[1] - k
+        slope = c1 * step[0] + c2 * step[1]
+        if slope.abs <= 1e-9
+          if value < -1e-9
+            high = -1.0
+            break
+          end
+        elsif slope.positive?
+          low = [low, -value / slope].max
+        else
+          high = [high, -value / slope].min
+        end
+      end
+      [low, high] if low < high
+    end
+  end
+
+  def self.open_joint_ranges(blocked, margin)
+    open = []
+    from = 0.0
+    blocked.sort.each do |low, high|
+      open << [from + margin, low - margin] if low - from > 2 * margin
+      from = [from, high].max
+    end
+    open << [from + margin, 1.0 - margin] if 1.0 - from > 2 * margin
+    open
+  end
+
+  def self.joints_for_range(floor, pitch_to_span, sx, sy, dx, dy, bond, target, allowed_low, allowed_high, half_grout)
+    px, py = floor.values_at(:p1, :p2)
+    ox, oy = floor.values_at(:off1, :off2)
+    row = ((sy + dy * target - oy) / py).floor
+    positions = []
+
+    horizontal = nearest_joint(sy, dy, oy, py, target, allowed_low, allowed_high)
+    if horizontal
+      full = dx.abs <= mm(0.05) && (dy.abs * pitch_to_span - py).abs <= mm(0.02)
+      positions << [horizontal, full]
+    end
+    # A more distant row lies beyond a closer horizontal floor joint.
+    ((row - 1)..(row + 1)).each do |index|
+      row_start = oy + index * py + half_grout
+      row_end = oy + (index + 1) * py - half_grout
+      low, high = if dy.abs <= 1e-9
+                    next unless sy.between?(row_start, row_end)
+                    [allowed_low, allowed_high]
+                  else
+                    [(row_start - sy) / dy, (row_end - sy) / dy].minmax
+                  end
+      low = [low, allowed_low].max
+      high = [high, allowed_high].min
+      next if high < low
+
+      column_phase = ox + ((index * bond) % 1.0) * px
+      vertical = nearest_joint(sx, dx, column_phase, px, target, low, high)
+      next unless vertical
+
+      full = dy.abs <= mm(0.05) && (dx.abs * pitch_to_span - px).abs <= mm(0.02)
+      positions << [vertical, full]
+    end
+    positions
+  end
+
+  def self.nearest_joint(start, step, phase, pitch, target, low, high)
+    return if step.abs <= 1e-9
+
+    min, max = [start + step * low, start + step * high].minmax
+    first = ((min - phase) / pitch - 1e-9).ceil
+    last = ((max - phase) / pitch + 1e-9).floor
+    return if first > last
+
+    index = ((start + step * target.clamp(low, high) - phase) / pitch).round.clamp(first, last)
+    (phase + index * pitch - start) / step
   end
 
   # Only four distinct corners on local grid axes qualify for rectangular clipping.

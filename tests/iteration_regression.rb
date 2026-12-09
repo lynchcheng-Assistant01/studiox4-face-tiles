@@ -39,6 +39,10 @@ module Geom
       Vector3d.new(x - other.x, y - other.y, z - other.z)
     end
 
+    def offset(axis, distance)
+      self.class.new(x + axis.x * distance, y + axis.y * distance, z + axis.z * distance)
+    end
+
     def project_to_plane(plane)
       a, b, c, d = plane
       length = a * a + b * b + c * c
@@ -132,8 +136,20 @@ class FaceTilesIterationTest < Minitest::Test
   Edge = Struct.new(:start, :end)
   Boundary = Struct.new(:edges)
   BoundaryFace = Struct.new(:normal, :outer_loop)
-  PlaneFace = Struct.new(:normal, :plane, :bounds)
-  Bounds = Struct.new(:min, :max)
+  PlaneFace = Struct.new(:normal, :plane, :bounds) do
+    def area
+      0.0
+    end
+
+    def vertices
+      []
+    end
+  end
+  Bounds = Struct.new(:min, :max) do
+    def center
+      Geom::Point3d.new((min.x + max.x) / 2.0, (min.y + max.y) / 2.0, (min.z + max.z) / 2.0)
+    end
+  end
   ReportModel = Struct.new(:selection, :active_entities)
   EditableEntities = Struct.new(:parent)
   SelectedFace = Struct.new(:name, :parent, :valid?)
@@ -200,6 +216,96 @@ class FaceTilesIterationTest < Minitest::Test
       error = assert_raises(Tiles::GenerationError) { Tiles.sanitize(OPTIONS.merge(mod_u: invalid)) }
       assert_match(/模數寬/, error.message)
     end
+  end
+
+  def test_wall_tile_long_side_depends_on_wall_choice_even_when_floor_axis_turns
+    floor_u = Geom::Vector3d.new(0, 1, 0)
+    floor_v = Geom::Vector3d.new(-1, 0, 0)
+    datum = point_mm(155, 300, 0)
+    wall = PlaneFace.new(floor_u, [0, 1, 0, 0], Bounds.new(point_mm(0, 0, 0), point_mm(3300, 0, 2800)))
+    settings = { u: floor_u, v: floor_v, datum: datum, mod_u: 450.mm, mod_v: 600.mm,
+                 off_u: 0.0, off_v: 0.0, role: :wall, ffl: 30.mm }
+    horizontal = Tiles.frame_for(wall, settings.merge(wall_orientation: :horizontal))
+    vertical = Tiles.frame_for(wall, settings.merge(wall_orientation: :vertical))
+    assert_equal [600.mm, 450.mm], horizontal.values_at(:p1, :p2)
+    assert_equal [450.mm, 600.mm], vertical.values_at(:p1, :p2)
+    tilted = Tiles.frame_for(wall, settings.merge(u: Geom::Vector3d.new(0.6, 0.8, 0), v: Geom::Vector3d.new(-0.8, 0.6, 0),
+                                                  wall_orientation: :vertical))
+    assert tilted[:ok]
+    assert_equal [450.mm, 600.mm], tilted.values_at(:p1, :p2)
+  end
+
+  def test_matching_pitches_align_every_floor_joint_and_rotated_tiles_keep_one_shared_joint
+    x = Geom::Vector3d.new(1, 0, 0)
+    y = Geom::Vector3d.new(0, 1, 0)
+    start = point_mm(0, 0, 0)
+    finish = point_mm(3200, 0, 0)
+    floor = { o: point_mm(250, 0, 0), a1: x, a2: y, p1: 600.mm, p2: 450.mm, off1: 0.0, off2: 0.0 }
+    wall = { o: point_mm(0, 0, 30), a1: x, n: y, p1: 600.mm }
+    result = Tiles.wall_seam(wall, floor, start, finish, 33.mm, 0.0)
+    assert result[:full]
+    assert_in_delta 250.mm, result[:offset], 1e-8
+    rotated = Tiles.wall_seam(wall.merge(p1: 450.mm), floor, start, finish, 33.mm, 0.0)
+    refute rotated[:full]
+    assert_in_delta 250.mm, rotated[:offset], 1e-8
+  end
+
+  def test_wall_seam_uses_the_last_staggered_floor_row
+    x = Geom::Vector3d.new(1, 0, 0)
+    y = Geom::Vector3d.new(0, 1, 0)
+    start = point_mm(0, 0, 0)
+    finish = point_mm(3200, 0, 0)
+    floor = { o: point_mm(200, 60, 0), a1: x, a2: y, p1: 600.mm, p2: 450.mm, off1: 0.0, off2: 0.0 }
+    wall = { o: point_mm(0, 0, 30), a1: x, n: y, p1: 600.mm }
+    result = Tiles.wall_seam(wall, floor, start, finish, 33.mm, 0.5)
+    assert result[:full]
+    assert_in_delta 500.mm, result[:offset], 1e-8
+  end
+
+  def test_staggered_alignment_uses_the_first_remaining_row_after_a_transverse_grout_band
+    x = Geom::Vector3d.new(1, 0, 0)
+    y = Geom::Vector3d.new(0, 1, 0)
+    start = point_mm(0, 0, 0)
+    finish = point_mm(1600, 0, 0)
+    floor = { o: point_mm(100, 34, 0), a1: x, a2: y, p1: 600.mm, p2: 450.mm, off1: 0.0, off2: 0.0 }
+    wall = { o: point_mm(0, 0, 30), a1: x, n: y, p1: 600.mm }
+    result = Tiles.wall_seam(wall, floor, start, finish, 33.mm, 0.5, grout: 3.mm)
+    assert result[:full]
+    assert_in_delta 100.mm, result[:offset], 1e-8
+    stacked = Tiles.wall_seam(wall, floor, start, finish, 33.mm, 0.0, grout: 3.mm)
+    assert stacked && stacked[:full], 'The perpendicular grout must still expose the next first aligned tile'
+    assert_in_delta 100.mm, stacked[:offset], 1e-8
+
+    inside_negative_y = Geom::Vector3d.new(0, -1, 0)
+    mirrored_floor = floor.merge(o: point_mm(100, -34, 0))
+    reversed = Tiles.wall_seam(wall.merge(n: inside_negative_y), mirrored_floor, finish, start, 33.mm, 0.5, grout: 3.mm)
+    assert reversed[:full]
+    assert_in_delta 400.mm, reversed[:offset], 1e-8
+  end
+
+  def test_partial_joint_is_chosen_after_corner_exclusion
+    x = Geom::Vector3d.new(1, 0, 0)
+    y = Geom::Vector3d.new(0, 1, 0)
+    start = point_mm(0, 0, 0)
+    finish = point_mm(1600, 0, 0)
+    floor = { o: point_mm(10, 230, 0), a1: x, a2: y, p1: 600.mm, p2: 450.mm, off1: 0.0, off2: 0.0,
+              boxes: [[[0.0, 1.0, 0.0, -10.mm], [0.0, -1.0, 0.0, -23.mm]]] }
+    wall = { o: point_mm(10, 0, 30), a1: x, n: y, p1: 450.mm, boxes: [] }
+    result = Tiles.wall_seam(wall, floor, start, finish, 33.mm, 0.0, grout: 3.mm)
+    refute result[:full]
+    assert_in_delta 150.mm, result[:offset], 1e-8
+  end
+
+  def test_wall_above_opening_keeps_the_adjacent_wall_grid_phase
+    x = Geom::Vector3d.new(1, 0, 0)
+    y = Geom::Vector3d.new(0, 1, 0)
+    wall = { ok: true, kind: :wall, o: point_mm(0, 0, 30), a1: x, n: y, p1: 450.mm, off1: 250.mm, alignment: :shared }
+    upper = wall.merge(o: point_mm(25, 0, 30), off1: 0, alignment: nil)
+    other_level = wall.merge(o: point_mm(0, 0, 3200), off1: 0, alignment: nil)
+    Tiles.inherit_wall_seams([[nil, wall], [nil, upper], [nil, other_level]], [{ 1 => true }, { 0 => true, 2 => true }, { 1 => true }],
+                             [[0, 1, 250.mm]])
+    assert_in_delta 225.mm, upper[:off1], 1e-8
+    assert_equal 0, other_level[:off1]
   end
 
   def test_reselecting_the_datum_keeps_the_request_and_settings_without_restart
@@ -342,36 +448,48 @@ class FaceTilesIterationTest < Minitest::Test
     assert_equal 1, work.counts[:discarded_cells]
     message = Tiles.completion_text({ faces: 1, tiles: 1, clipped: 0, tile_size: [597, 597], layout_m2: 0.356409,
                                       notes: [], skipped: [], work: work.counts })
-    assert_includes message, '小於 4 mm² 的裁切略過 1 格'
+    assert_includes message, '小於 0.04 cm² 的裁切略過 1 格'
     assert_includes message, '整磚 1 片'
   end
 
   def test_confirmed_sizes_and_pattern_open_as_defaults_after_a_restart
     with_prompt_model do |model|
-      chosen = ['72cm', '36cm', '2.5 mm', '1cm', '2cm', '對心（磚中心落在放樣點）',
-                Tiles::BOND_MODES[2].last, Tiles::CORNER_MODES[1].last, Tiles::HORIZONTAL_MODES.last.last]
+      chosen = ['72', '36cm', '2.5 mm', '1', '2', '對心（磚中心落在放樣點）',
+                Tiles::BOND_MODES[2].last, Tiles::CORNER_MODES[1].last, Tiles::HORIZONTAL_MODES.last.last, Tiles::WALL_ORIENTATIONS.last.last]
       UI.input_responses = [chosen, false]
       Tiles.prompt
       clear_prompt_memory
       Tiles.prompt
 
       assert_equal 1, model.tools.size
-      assert_equal ['600.0', '600.0', '3.0'], UI.input_defaults[0].first(3)
-      assert_equal %w[720.0 360.0 2.5 10.0 20.0], UI.input_defaults[1].first(5)
+      assert_equal %w[60 60 0.3], UI.input_defaults[0].first(3)
+      assert_equal %w[72 36 0.25 1 2], UI.input_defaults[1].first(5)
       assert_equal chosen.last(4), UI.input_defaults[1].last(4)
+    end
+  end
+
+  def test_old_saved_millimetres_open_as_centimetres_without_changing_size
+    with_prompt_model do |_model|
+      original = OPTIONS.merge(mod_u: 725.25, grout: 2.5)
+      Sketchup.write_default(Tiles::SETTINGS_SECTION, Tiles::SETTINGS_KEY,
+                             JSON.generate(original.slice(:mod_u, :mod_v, :grout, :tile_t, :base_t)))
+      UI.input_responses = [false]
+      Tiles.prompt
+      assert_equal %w[72.525 45 0.25 1 2], UI.input_defaults.first.first(5)
+      assert_equal Tiles::WALL_ORIENTATIONS.first.last, UI.input_defaults.first.last
     end
   end
 
   def test_damaged_saved_settings_do_not_block_starting_with_valid_defaults
     with_prompt_model do |_model|
-      UI.input_responses = [[720, 360, 3, 10, 20, '對心（磚中心落在放樣點）', Tiles::BOND_MODES[2].last,
-                             Tiles::CORNER_MODES[1].last, Tiles::HORIZONTAL_MODES.last.last], false]
+      UI.input_responses = [[72, 36, 0.3, 1, 2, '對心（磚中心落在放樣點）', Tiles::BOND_MODES[2].last,
+                             Tiles::CORNER_MODES[1].last, Tiles::HORIZONTAL_MODES.last.last, Tiles::WALL_ORIENTATIONS.last.last], false]
       Tiles.prompt
       Sketchup.preferences.transform_values! { |_value| '{"mod_u":null,"bond":"invalid"}' }
       clear_prompt_memory
       Tiles.prompt
 
-      assert_equal ['600.0', '600.0', '3.0'], UI.input_defaults.last.first(3)
+      assert_equal %w[60 60 0.3], UI.input_defaults.last.first(3)
       assert_equal Tiles::BOND_MODES.first.last, UI.input_defaults.last[6]
     end
   end
@@ -379,8 +497,8 @@ class FaceTilesIterationTest < Minitest::Test
   def test_declines_stale_edit_scope_after_the_dimension_adjustment_confirmation
     with_prompt_model do |model|
       other = PromptModel.new([], EditableEntities.new(Object.new), [])
-      UI.input_responses = [[600, 600, 45, 10, 20, '對縫（縫交點落在放樣點）', Tiles::BOND_MODES.first.last,
-                             Tiles::CORNER_MODES.first.last, Tiles::HORIZONTAL_MODES.first.last]]
+      UI.input_responses = [[60, 60, 4.5, 1, 2, '對縫（縫交點落在放樣點）', Tiles::BOND_MODES.first.last,
+                             Tiles::CORNER_MODES.first.last, Tiles::HORIZONTAL_MODES.first.last, Tiles::WALL_ORIENTATIONS.first.last]]
       change_model = lambda do |message, *_flags|
         UI.messages << message
         Sketchup.active_model = other if message.include?('採用以上尺寸')
@@ -388,7 +506,7 @@ class FaceTilesIterationTest < Minitest::Test
       end
       UI.stub(:messagebox, change_model) { Tiles.prompt }
 
-      assert_includes UI.messages.first, '調整為 30.0 mm'
+      assert_includes UI.messages.first, '調整為 3 cm'
       assert_equal 0, model.tools.length
       assert_empty other.tools
       assert_empty Sketchup.preferences

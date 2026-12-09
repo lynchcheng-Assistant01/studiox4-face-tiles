@@ -309,14 +309,14 @@ module X4FaceTilesQuality
     had_last = FT.instance_variable_defined?(:@last)
     last = FT.instance_variable_get(:@last)
     FT.remove_instance_variable(:@last) if had_last
-    plain = [600, 450, 3, 10, 20, '對縫（縫交點落在放樣點）', FT::BOND_MODES[2].last,
-             FT::CORNER_MODES.first.last, FT::HORIZONTAL_MODES.first.last]
+    plain = [60, 45, 0.3, 1, 2, '對縫（縫交點落在放樣點）', FT::BOND_MODES[2].last,
+             FT::CORNER_MODES.first.last, FT::HORIZONTAL_MODES.first.last, FT::WALL_ORIENTATIONS.first.last]
     invalid = plain.dup
     invalid[0] = '600abc'
     clamp = plain.dup
-    clamp[2] = '31.5'
+    clamp[2] = '3.15'
     good = plain.dup
-    good[0], good[2] = ['600.5', '1.5']
+    good[0], good[2] = ['60.05', '0.15']
     responses = [invalid, clamp, good, false]
     seen = []
     alerts = []
@@ -339,10 +339,10 @@ module X4FaceTilesQuality
     end
     selection = tools.first&.instance_variable_get(:@opts) || {}
     invalid_retained = seen[1] && seen[1][0].to_s == '600abc' && seen[1][6] == plain[6]
-    rejected_retained = seen[2] && seen[2][2].to_s == '31.5'
-    remembered = seen[3] && seen[3][0].to_s == '600.5' && seen[3][2].to_s == '1.5'
+    rejected_retained = seen[2] && seen[2][2].to_s == '3.15'
+    remembered = seen[3] && seen[3][0].to_s == '60.05' && seen[3][2].to_s == '0.15'
     { ok: !!(invalid_retained && rejected_retained && remembered && tools.length == 1 &&
-             selection[:mod_u].to_f == 600.5 && selection[:grout].to_f == 1.5 && selection[:bond] == :third),
+             (selection[:mod_u].to_f - 600.5).abs < 1e-8 && selection[:grout].to_f == 1.5 && selection[:bond] == :third),
       api_driven: true, dialog_count: seen.length, tool_count: tools.length, invalid_retained: invalid_retained,
       rejected_retained: rejected_retained, remembered: remembered, alerts: alerts }
   ensure

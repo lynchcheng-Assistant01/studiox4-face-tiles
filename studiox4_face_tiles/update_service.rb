@@ -7,7 +7,7 @@ require 'tmpdir'
 require 'uri'
 
 module StudioX4
-  module ExtensionCatalogV4
+  module ExtensionConsole
     unless const_defined?(:Service, false)
       NUM = '(?:0|[1-9][0-9]*)'
       SEMVER = "#{NUM}\\.#{NUM}\\.#{NUM}"
@@ -77,28 +77,27 @@ module StudioX4
         VERSION_LITERAL = /(['"])(#{RENDERER_VERSION})\1/
         LOADER_VERSION = /^[ \t]*(?:ext|extension)\.version[ \t]*=[ \t]*(?:#{VERSION_LITERAL}|(VERSION))(?:\.freeze)?[ \t]*(?:#[^\n]*)?\r?$/
         BEZIER_VERSION = /^[ \t]*VERSION[ \t]*=[ \t]*#{VERSION_LITERAL}(?:\.freeze)?[ \t]*(?:#[^\n]*)?\r?$/
-        LOADER_IDS = PRODUCTS.transform_values { |product| product.fetch(:loader) }.invert.freeze
-        REGISTERED_IDS = PRODUCTS.transform_values do |product|
-          product.fetch(:registered_name, product.fetch(:name))
-        end.invert.freeze
-
-        def self.read
-          loaded = StudioX4.modeling_update_versions
-          registry = registered_extensions
-          files = plugin_files
-          PRODUCTS.each_key.with_object({}) do |id, result|
+        def self.read(products = PRODUCTS)
+          loaded = StudioX4.respond_to?(:modeling_update_versions) ? StudioX4.modeling_update_versions : {}
+          registry = registered_extensions(products)
+          files = plugin_files(products)
+          products.each_key.with_object({}) do |id, result|
             result[id] = local_state(id, loaded[id], registry && registry[id], !registry.nil?, files)
           end
         end
 
-        def self.registered_extensions
+        def self.registered_extensions(products)
+          loader_ids = products.transform_values { |product| product.fetch(:loader) }.invert
+          registered_ids = products.transform_values do |product|
+            product.fetch(:registered_name, product.fetch(:name))
+          end.invert
           groups = {}
           Sketchup.extensions.each do |extension|
             path = extension.respond_to?(:extension_path) ? extension.extension_path : nil
             basename = File.basename(path.to_s.tr('\\', '/')).downcase
             loader = basename.sub(RUBY_EXTENSION, '')
-            id = LOADER_IDS[loader] unless loader == basename
-            id ||= REGISTERED_IDS[extension.name]
+            id = loader_ids[loader] unless loader == basename
+            id ||= registered_ids[extension.name]
             (groups[id] ||= []) << extension if id
           end
           groups
@@ -106,12 +105,12 @@ module StudioX4
           nil
         end
 
-        def self.plugin_files
+        def self.plugin_files(products)
           directory = Sketchup.find_support_file('Plugins')
           return unless directory && File.directory?(directory)
 
           entries = Dir.entries(directory).each_with_object({}) { |name, list| list[name.downcase] = name }
-          PRODUCTS.each_with_object({}) do |(id, product), files|
+          products.each_with_object({}) do |(id, product), files|
             loader = product.fetch(:loader)
             if (plain = entries[loader + '.rb'])
               files[id] = plain_loader_version(File.join(directory, plain), id) || true
@@ -141,7 +140,7 @@ module StudioX4
             declared = bytes.scan(BEZIER_VERSION)
             version = declared.first.last if declared.length == 1
           end
-          version if ExtensionCatalogV4.version_parts(id, version)
+          version if ExtensionConsole.version_parts(id, version)
         rescue SystemCallError, IOError
           nil
         end
@@ -174,13 +173,13 @@ module StudioX4
 
         def self.newest_version(id, registered, disk_version)
           return registered unless disk_version
-          return disk_version unless ExtensionCatalogV4.version_parts(id, registered)
+          return disk_version unless ExtensionConsole.version_parts(id, registered)
 
-          ExtensionCatalogV4.newer?(id, disk_version, registered) ? disk_version : registered
+          ExtensionConsole.newer?(id, disk_version, registered) ? disk_version : registered
         end
 
         def self.loaded_state(id, running, installed)
-          if ExtensionCatalogV4.newer?(id, installed, running)
+          if ExtensionConsole.newer?(id, installed, running)
             return { presence: 'unloaded', version: installed }
           end
 
@@ -195,7 +194,9 @@ module StudioX4
       # Keep the native request alive until the callback or deadline. SketchUp
       # owns TLS and the OS proxy configuration. Validate every exposed redirect.
       class GithubHttp
-        CATALOG_URL = 'https://raw.githubusercontent.com/lynchcheng-Assistant01/studiox4-sketchup-tools/main/catalog/releases.json'
+        CATALOG_URL = 'https://raw.githubusercontent.com/lynchcheng-Assistant01/studiox4-sketchup-tools/main/catalog/console-v2.json'
+        LEGACY_CATALOG_URL = 'https://raw.githubusercontent.com/lynchcheng-Assistant01/studiox4-sketchup-tools/main/catalog/releases.json'
+        CATALOG_URLS = [CATALOG_URL, LEGACY_CATALOG_URL].freeze
         ASSET_HOSTS = %w[github.com release-assets.githubusercontent.com objects.githubusercontent.com].freeze
         REDIRECT_CODES = [301, 302, 303, 307, 308].freeze
         MAX_REDIRECTS = 4
@@ -228,7 +229,7 @@ module StudioX4
 
         def trusted_uri(value, kind)
           uri = URI.parse(value)
-          return uri if kind == :catalog && uri.to_s == CATALOG_URL
+          return uri if kind == :catalog && CATALOG_URLS.include?(uri.to_s)
           if kind == :asset && uri.is_a?(URI::HTTPS) && ASSET_HOSTS.include?(uri.host&.downcase) &&
              uri.port == 443 && !uri.userinfo && !uri.fragment
             return uri
@@ -273,6 +274,9 @@ module StudioX4
             end
 
             next_uri = trusted_uri(URI.join(uri.to_s, address).to_s, flight[:kind])
+            if flight[:kind] == :catalog && next_uri != uri
+              raise UpdateError, 'GitHub 下載轉址無效。'
+            end
             start_request(flight, next_uri)
           elsif code == 200
             bytes = response.body
@@ -320,6 +324,16 @@ module StudioX4
         FAMILY_REPO = "#{OWNER}/studiox4-sketchup-tools"
         RENDERER_REPO = "#{OWNER}/studiox4-render-downloads"
         REPOSITORIES = [TILES_REPO, FAMILY_REPO, RENDERER_REPO].freeze
+        PLATFORMS = { platform_osx: 'mac', platform_win: 'windows' }.freeze
+        MIN_SKETCHUP = 2017
+        PRODUCT_FIELDS = %w[id loader min_sketchup name platforms purpose registered_name repo].freeze
+        PRODUCT_ID = /\A[a-z][a-z0-9_]{0,63}\z/
+        PRODUCT_LOADER = /\A(?:x4|studiox4)_[a-z][a-z0-9_]{0,63}\z/
+        DEFAULT_PRODUCTS = PRODUCTS.each_with_object({}) do |(id, product), result|
+          repo = { 'renderer' => RENDERER_REPO, 'face_tiles' => TILES_REPO }.fetch(id, FAMILY_REPO)
+          result[id] = product.merge(registered_name: product.fetch(:registered_name, product.fetch(:name)),
+                                     repo: repo, platforms: PLATFORMS.values.freeze, min_sketchup: MIN_SKETCHUP).freeze
+        end.freeze
         RENDERER_ASSET_MATCH = /\AStudioX4-OpenAI-Render-(#{RENDERER_VERSION})-mac-windows\.rbz\z/
         FAMILY_TAG_MATCH = /\Av([0-9]{4})\.([1-9][0-9]?)\.([1-9][0-9]?)(?:\.#{NUM})?\z/
         DIGEST_MATCH = /\Asha256:([a-f0-9]{64})\z/
@@ -334,6 +348,8 @@ module StudioX4
           'unknown' => '無法確認本機安裝狀態。請在擴充功能管理員檢查。'
         }.freeze
         BUSY_MESSAGE = '目前有建模或渲染工作正在執行，完成後可再安裝或更新。'
+        WAREHOUSE_MESSAGE = '此環境由 Extension Warehouse 管理安裝與更新。'
+        INCOMPATIBLE_MESSAGE = '此版本不支援目前的 SketchUp 版本或作業系統。'
         CHECKING_MESSAGE = '正在檢查 X4 外掛的正式版本…'
         CATALOG_FORMAT_ERROR = 'X4 外掛發行目錄的格式無效，請重新檢查。'
         CATALOG_READ_ERROR = '無法讀取 X4 外掛發行目錄，請重新檢查。'
@@ -350,18 +366,19 @@ module StudioX4
         end
         private_constant :CatalogObject
 
-        def initialize(inventory:, busy:, publish:)
+        def initialize(busy:, publish:, inventory: nil, warehouse: -> { false })
           @inventory = inventory
           @busy = busy
+          @warehouse = warehouse
           @publish = publish
           @http = GithubHttp.new
-          @rows = PRODUCTS.each_with_object({}) do |(id, product), rows|
-            rows[id] = { id: id, name: product.fetch(:name), presence: 'unknown', installed: nil, version: nil,
-                         phase: 'idle', message: PRESENCE_MESSAGES.fetch('unknown'), notes: nil }
-          end
+          @rows = {}
           @check = nil
           @releases = {}
           @install_job = nil
+          @batch = { phase: 'idle', pending: [], installed: [], failed: [] }
+          @batch_offers = {}
+          set_products(DEFAULT_PRODUCTS)
         end
 
         def state
@@ -369,7 +386,8 @@ module StudioX4
           rows = @rows.values.map do |row|
             row.transform_values { |value| value.is_a?(String) ? value.dup : value }
           end
-          { rows: rows, checking: !@check.nil?, installing: !@install_job.nil? }
+          batch = @batch.transform_values { |value| value.is_a?(Array) ? value.map(&:dup) : value.dup }
+          { rows: rows, checking: !@check.nil?, installing: !!@install_job || @batch[:phase] == 'running', batch: batch }
         end
 
         def install_locked?(id)
@@ -377,74 +395,92 @@ module StudioX4
         end
 
         def check
-          return false if @check || @install_job
+          return false if @check || @install_job || active_batch? || warehouse?
 
           refresh_inventory
-          ids = @rows.keys.select { |id| eligible_for_check?(id) }
-          if ids.empty?
-            publish
-            return false
-          end
-
           token = @check = Object.new
-          ids.each do |id|
-            @releases.delete(id)
-            status(id, 'checking', CHECKING_MESSAGE)
+          @releases.clear
+          @rows.each_key do |id|
+            status(id, 'checking', CHECKING_MESSAGE) if eligible_for_check?(id) && !@batch[:failed].include?(id)
           end
           publish
-          begin
-            fetch(GithubHttp::CATALOG_URL, META_LIMIT, :catalog) { |body, error| complete_check(token, body, error) }
-          rescue StandardError, ScriptError
-            complete_check(token, nil, GithubHttp::CONNECTION_ERROR)
-          end
+          request_catalog(token, legacy: false)
           true
         end
 
         def install(id, intent = 'update')
           return false unless (id.is_a?(String) || id.is_a?(Symbol)) && OFFER_PHASE.key?(intent) &&
-                              !@check && !@install_job
+                              !@check && !@install_job && !active_batch? && !warehouse?
 
           refresh_inventory
           id = id.to_s
-          row = @rows[id]
-          release = @releases[id]
-          phase = OFFER_PHASE.fetch(intent)
-          return false unless row && row[:phase] == phase && release && release[:intent] == intent
-          if busy?
-            status(id, phase, BUSY_MESSAGE, release)
-            publish
-            return false
-          end
+          release = offer(id, intent)
+          release ? start_download(id, release, batch: false) : false
+        end
 
-          job = { id: id, release: release, waiting: true, inventory_changed: false }
-          @install_job = job
-          status(id, 'downloading', '正在下載並核對安裝包…', release)
-          publish
-          unless ready_to_install?(job)
-            @install_job = nil
-            publish
-            return false
-          end
+        def install_batch(ids)
+          return false unless ids.is_a?(Array) && !@check && !@install_job && !active_batch? && !warehouse?
 
-          begin
-            fetch(release[:url], release[:size], :asset) { |body, error| complete_download(job, body, error) }
-          rescue StandardError, ScriptError
-            complete_download(job, nil, GithubHttp::CONNECTION_ERROR)
+          refresh_inventory
+          requested = ids.each_with_object({}) do |id, selected|
+            selected[id.to_s] = true if id.is_a?(String) || id.is_a?(Symbol)
           end
+          offers = @rows.each_key.with_object({}) do |id, accepted|
+            next unless requested.key?(id)
+
+            release = offer(id, 'install')
+            accepted[id] = release if release
+          end
+          return false if offers.empty?
+
+          @batch_offers = offers
+          @batch = { phase: 'running', pending: offers.keys, installed: [], failed: [] }
+          advance_batch
+          true
+        end
+
+        def resume_batch
+          return false unless @batch[:phase] == 'paused' && !warehouse? && !busy?
+
+          @batch[:phase] = 'running'
+          advance_batch
+          true
+        end
+
+        def retry_batch
+          return false unless @batch[:phase] == 'finished' && @batch[:failed].any? && !@check && !@install_job && !warehouse?
+
+          @batch[:phase] = 'running'
+          @batch[:pending] = @batch[:failed]
+          @batch[:failed] = []
+          advance_batch
           true
         end
 
         private
 
-        def repository(id)
-          return TILES_REPO if id == 'face_tiles'
-          return RENDERER_REPO if id == 'renderer'
+        def set_products(products)
+          @products = @rows.each_with_object(products.dup) do |(id, row), current|
+            if row[:phase] == 'installed' || @batch[:failed].include?(id)
+              current[id] ||= @products.fetch(id)
+            end
+          end
+          @rows = @products.each_with_object({}) do |(id, product), rows|
+            row = @rows[id] || { id: id, presence: 'unknown', installed: nil, version: nil,
+                                 phase: 'idle', message: PRESENCE_MESSAGES.fetch('unknown'), notes: nil }
+            rows[id] = row.merge!(name: product.fetch(:name), purpose: product.fetch(:purpose))
+          end
+        end
 
-          FAMILY_REPO
+        def host
+          version = Sketchup.version.to_s[/\A[0-9]+(?=\.|\z)/].to_i
+          [PLATFORMS[Sketchup.platform], version < 100 ? version + 2000 : version]
+        rescue StandardError, ScriptError
+          [nil, nil]
         end
 
         def inventory_records
-          records = @inventory.call
+          records = @inventory ? @inventory.call : Inventory.read(@products)
           records.is_a?(Hash) ? records : {}
         rescue StandardError, ScriptError
           {}
@@ -477,12 +513,16 @@ module StudioX4
 
         def refresh_inventory
           records = inventory_records
+          platform, year = host
           @rows.each do |id, row|
             presence, version = inventory_state(records, id)
-            next if local_state(row) == [presence, version]
+            product = @products.fetch(id)
+            compatible = !year.nil? && year >= product.fetch(:min_sketchup) && product.fetch(:platforms).include?(platform)
+            next if row.values_at(:presence, :installed, :compatible) == [presence, version, compatible]
 
             row[:presence] = presence
             row[:installed] = version
+            row[:compatible] = compatible
             # The installer can load an extension immediately. Its row still
             # stays pending until this service is recreated after restarting.
             next if row[:phase] == 'installed'
@@ -492,12 +532,14 @@ module StudioX4
             end
 
             @releases.delete(id)
-            reset_local_phase(id, row)
+            reset_local_phase(id, row) unless @batch[:failed].include?(id) && row[:phase] == 'error'
           end
         end
 
         def reset_local_phase(id, row)
-          if row[:presence] == 'loaded' && !ExtensionCatalogV4.version_parts(id, row[:installed])
+          if !row[:compatible]
+            status(id, 'incompatible', INCOMPATIBLE_MESSAGE)
+          elsif row[:presence] == 'loaded' && !ExtensionConsole.version_parts(id, row[:installed])
             status(id, 'error', INSTALLED_INVALID)
           elsif @check && eligible_for_check?(id)
             status(id, 'checking', CHECKING_MESSAGE)
@@ -508,39 +550,57 @@ module StudioX4
 
         def eligible_for_check?(id)
           row = @rows.fetch(id)
-          row[:phase] != 'installed' &&
-            (row[:presence] == 'missing' || (row[:presence] == 'loaded' && ExtensionCatalogV4.version_parts(id, row[:installed])))
+          row[:phase] != 'installed' && row[:compatible] &&
+            (row[:presence] == 'missing' || (row[:presence] == 'loaded' && ExtensionConsole.version_parts(id, row[:installed])))
         end
 
-        def complete_check(token, body, error)
+        def request_catalog(token, legacy:)
+          url = legacy ? GithubHttp::LEGACY_CATALOG_URL : GithubHttp::CATALOG_URL
+          fetch(url, META_LIMIT, :catalog) { |body, error| complete_check(token, body, error, legacy: legacy) }
+        rescue StandardError, ScriptError
+          complete_check(token, nil, GithubHttp::CONNECTION_ERROR, legacy: legacy)
+        end
+
+        def complete_check(token, body, error, legacy:)
           return unless @check.equal?(token)
+
+          if error && !legacy && !warehouse?
+            request_catalog(@check = Object.new, legacy: true)
+            return
+          end
 
           refresh_inventory
           @check = nil
-          ids = @rows.keys.select { |id| eligible_for_check?(id) }
           begin
+            raise UpdateError, WAREHOUSE_MESSAGE if warehouse?
             raise UpdateError, error if error
 
-            releases = parse_catalog(body)
-            ids.group_by { |id| repository(id) }.each do |repo, products|
+            products, releases = parse_catalog(body, legacy: legacy)
+            set_products(products)
+            refresh_inventory
+            ids = products.keys.select { |id| eligible_for_check?(id) }
+            ids.group_by { |id| products.fetch(id).fetch(:repo) }.each do |repo, products_for_repo|
               release = releases.fetch(repo)
               validate_release(repo, release)
-              products.each { |id| update_offer(id, repo, release) }
+              products_for_repo.each { |id| update_offer(id, repo, release) }
             rescue UpdateError => problem
-              products.each { |id| status(id, 'error', problem.message) }
+              products_for_repo.each { |id| status(id, 'error', problem.message) }
             end
           rescue UpdateError => problem
-            ids.each { |id| status(id, 'error', problem.message) }
+            @rows.each_key do |id|
+              status(id, 'error', problem.message) if eligible_for_check?(id) && !@batch[:failed].include?(id)
+            end
           end
           publish
         end
 
-        def parse_catalog(body)
+        def parse_catalog(body, legacy:)
           text = body.dup.force_encoding(Encoding::UTF_8) if body.is_a?(String)
           raise UpdateError, CATALOG_READ_ERROR unless text && text.valid_encoding?
 
           catalog = JSON.parse(text, object_class: CatalogObject)
-          unless catalog.is_a?(Hash) && catalog.size == 2 && catalog['schema'].eql?(1)
+          expected_schema, expected_fields = legacy ? [1, 2] : [2, 3]
+          unless catalog.is_a?(Hash) && catalog.size == expected_fields && catalog['schema'].eql?(expected_schema)
             raise UpdateError, CATALOG_FORMAT_ERROR
           end
 
@@ -549,9 +609,52 @@ module StudioX4
             raise UpdateError, CATALOG_FORMAT_ERROR
           end
 
-          releases
+          products = if legacy
+                       # V4 supplies release assets only. Keep any trusted V2 restrictions for its known products.
+                       @products.select { |id, _product| DEFAULT_PRODUCTS.key?(id) }
+                     else
+                       parse_products(catalog['products'])
+                     end
+          [products, releases]
         rescue JSON::ParserError, TypeError, EncodingError
           raise UpdateError, CATALOG_READ_ERROR
+        end
+
+        def parse_products(items)
+          raise UpdateError, CATALOG_FORMAT_ERROR unless items.is_a?(Array)
+
+          products = {}
+          loaders = {}
+          registered_names = {}
+          items.each do |item|
+            unless item.is_a?(Hash) && item.keys.sort == PRODUCT_FIELDS
+              raise UpdateError, CATALOG_FORMAT_ERROR
+            end
+
+            id, loader, name, registered, purpose, repo, platforms, minimum =
+              item.values_at('id', 'loader', 'name', 'registered_name', 'purpose', 'repo', 'platforms', 'min_sketchup')
+            unless id.is_a?(String) && id.ascii_only? && PRODUCT_ID.match?(id) && id != 'console' && !products.key?(id) &&
+                   loader.is_a?(String) && loader.ascii_only? && PRODUCT_LOADER.match?(loader) &&
+                   loader != 'studiox4_console' && !loaders.key?(loader) &&
+                   [name, registered, purpose].all? { |value| value.is_a?(String) && value.valid_encoding? && !value.strip.empty? } &&
+                   !registered_names.key?(registered) && platforms.is_a?(Array) && platforms.any? &&
+                   (platforms - PLATFORMS.values).empty? && platforms.uniq == platforms &&
+                   minimum.is_a?(Integer) && minimum.between?(MIN_SKETCHUP, 9999)
+              raise UpdateError, CATALOG_FORMAT_ERROR
+            end
+
+            known = DEFAULT_PRODUCTS[id]
+            identity = known ? known.values_at(:loader, :registered_name, :repo) : [loader, registered, FAMILY_REPO]
+            raise UpdateError, CATALOG_FORMAT_ERROR unless [loader, registered, repo] == identity
+
+            products[id] = { name: name, registered_name: registered, loader: loader, purpose: purpose,
+                             repo: repo, platforms: platforms, min_sketchup: minimum }.freeze
+            loaders[loader] = true
+            registered_names[registered] = true
+          end
+          raise UpdateError, CATALOG_FORMAT_ERROR unless DEFAULT_PRODUCTS.keys.all? { |id| products.key?(id) }
+
+          { 'renderer' => products.delete('renderer') }.merge(products)
         end
 
         def validate_release(repo, item)
@@ -567,9 +670,9 @@ module StudioX4
                         date = FAMILY_TAG_MATCH.match(tag)
                         date && Date.valid_date?(*date.captures.map(&:to_i))
                       elsif repo == RENDERER_REPO
-                        tag.start_with?('v') && ExtensionCatalogV4.version_parts('renderer', tag.delete_prefix('v'))
+                        tag.start_with?('v') && ExtensionConsole.version_parts('renderer', tag.delete_prefix('v'))
                       else
-                        tag.start_with?('v') && ExtensionCatalogV4.version_parts('face_tiles', tag.delete_prefix('v'))
+                        tag.start_with?('v') && ExtensionConsole.version_parts('face_tiles', tag.delete_prefix('v'))
                       end
           raise UpdateError, 'GitHub 正式發行的版本標籤無效。' unless valid_tag
         end
@@ -583,7 +686,7 @@ module StudioX4
             @releases[id] = release.merge(intent: 'install', from: local_state(row))
             status(id, 'installable', "可安裝 v#{release[:version]}。", release)
           when 'loaded'
-            if ExtensionCatalogV4.newer?(id, release[:version], installed)
+            if ExtensionConsole.newer?(id, release[:version], installed)
               @releases[id] = release.merge(intent: 'update', from: local_state(row))
               status(id, 'available', "可更新至 v#{release[:version]}。", release)
             else
@@ -597,7 +700,7 @@ module StudioX4
         end
 
         def select_asset(id, repo, item)
-          prefix = PRODUCTS.fetch(id).fetch(:loader).tr('_', '-')
+          prefix = @products.fetch(id).fetch(:loader).tr('_', '-')
           names = id == 'renderer' ? RENDERER_ASSET_MATCH : /\A#{Regexp.escape(prefix)}-v(#{SEMVER})\.rbz\z/
           tag = item.fetch('tag_name')
           candidates = item.fetch('assets').each_with_object([]) do |asset, found|
@@ -614,7 +717,7 @@ module StudioX4
 
             found << [version, asset]
           end
-          latest = candidates.max_by { |version, _asset| ExtensionCatalogV4.version_parts(id, version) }
+          latest = candidates.max_by { |version, _asset| ExtensionConsole.version_parts(id, version) }
           unless latest && candidates.count { |version, _asset| version == latest.first } == 1
             raise UpdateError, '正式發行缺少唯一的官方安裝包。'
           end
@@ -635,6 +738,50 @@ module StudioX4
             digest: digest[1], notes: body.is_a?(String) ? body.scrub.strip : '' }
         end
 
+        def offer(id, intent)
+          release = @releases[id]
+          release if @rows.dig(id, :phase) == OFFER_PHASE.fetch(intent) && release && release[:intent] == intent
+        end
+
+        def active_batch?
+          %w[running paused].include?(@batch[:phase])
+        end
+
+        def advance_batch
+          return if @advancing_batch
+
+          @advancing_batch = true
+          begin
+            while @batch[:phase] == 'running' && !@install_job
+              id = @batch[:pending].first
+              start_download(id, @batch_offers.fetch(id), batch: true)
+            end
+          ensure
+            @advancing_batch = false
+          end
+        end
+
+        def start_download(id, release, batch:)
+          job = @install_job = { id: id, release: release, batch: batch, waiting: true, inventory_changed: false }
+          outcome = installation_hold(job)
+          unless outcome
+            status(id, 'downloading', '正在下載並核對安裝包…', release)
+            publish
+            outcome = installation_hold(job)
+          end
+          if outcome
+            finish_install(job, outcome)
+            return false
+          end
+
+          begin
+            fetch(release[:url], release[:size], :asset) { |body, error| complete_download(job, body, error) }
+          rescue StandardError, ScriptError
+            complete_download(job, nil, GithubHttp::CONNECTION_ERROR)
+          end
+          true
+        end
+
         def complete_download(job, bytes, error)
           return unless @install_job.equal?(job) && job[:waiting]
 
@@ -642,65 +789,102 @@ module StudioX4
           id = job.fetch(:id)
           release = job.fetch(:release)
           begin
-            raise UpdateError, error if error
-            unless bytes.is_a?(String) && bytes.bytesize == release[:size] &&
-                   Digest::SHA256.hexdigest(bytes) == release[:digest]
-              raise UpdateError, '下載檔案未通過大小與 SHA-256 核對，請重新檢查更新。'
-            end
-            return unless ready_to_install?(job)
-
-            status(id, 'installing', '正在安裝外掛…', release)
-            publish
-            return unless ready_to_install?(job)
-
-            Dir.mktmpdir('studiox4-modeling-update-') do |directory|
-              path = File.join(directory, release[:name])
-              File.binwrite(path, bytes)
-              return unless ready_to_install?(job)
-              raise UpdateError, 'SketchUp 安裝失敗，請重新檢查更新。' unless install_archive(path)
-            end
-            @releases.delete(id)
-            status(id, 'installed', "已安裝 v#{release[:version]}。儲存模型後，請重新啟動 SketchUp。", release)
+            outcome = install_download(job, bytes, error)
           rescue UpdateError => problem
-            @releases.delete(id)
             status(id, 'error', problem.message, release)
           rescue Interrupt
-            @releases.delete(id)
             status(id, 'error', '安裝已取消，可重新檢查更新。', release)
           rescue Exception => problem # SketchUp can raise a plain Exception during archive extraction.
             raise unless problem.instance_of?(Exception) || problem.is_a?(StandardError) || problem.is_a?(ScriptError)
 
-            @releases.delete(id)
             status(id, 'error', 'SketchUp 無法完成安裝，請重新檢查更新。', release)
           ensure
-            @install_job = nil
-            publish
+            finish_install(job, outcome || :failed)
           end
         end
 
-        def ready_to_install?(job)
+        def install_download(job, bytes, error)
+          id = job.fetch(:id)
+          release = job.fetch(:release)
+          raise UpdateError, error if error
+          unless bytes.is_a?(String) && bytes.bytesize == release[:size] &&
+                 Digest::SHA256.hexdigest(bytes) == release[:digest]
+            raise UpdateError, '下載檔案未通過大小與 SHA-256 核對，請重新檢查更新。'
+          end
+
+          hold = installation_hold(job)
+          return hold if hold
+
+          status(id, 'installing', '正在安裝外掛…', release)
+          publish
+          hold = installation_hold(job)
+          return hold if hold
+
+          Dir.mktmpdir('studiox4-modeling-update-') do |directory|
+            path = File.join(directory, release[:name])
+            File.binwrite(path, bytes)
+            hold = installation_hold(job)
+            return hold if hold
+
+            raise UpdateError, 'SketchUp 安裝失敗，請重新檢查更新。' unless install_archive(path)
+          end
+          status(id, 'installed', "已安裝 v#{release[:version]}。儲存模型後，請重新啟動 SketchUp。", release)
+          :installed
+        end
+
+        def installation_hold(job)
           refresh_inventory
           id = job.fetch(:id)
           release = job.fetch(:release)
           row = @rows.fetch(id)
+          if warehouse?
+            status(id, 'error', WAREHOUSE_MESSAGE, release)
+            return :paused
+          end
+          unless row[:compatible]
+            status(id, job[:batch] ? 'error' : 'incompatible', INCOMPATIBLE_MESSAGE, release)
+            return :failed
+          end
           if job[:inventory_changed] || local_state(row) != release[:from]
-            @releases.delete(id)
-            if release[:intent] == 'update' && row[:presence] == 'loaded' &&
-               ExtensionCatalogV4.version_parts(id, row[:installed]) && !ExtensionCatalogV4.newer?(id, release[:version], row[:installed])
+            if job[:batch]
+              status(id, 'error', INVENTORY_CHANGED, release)
+            elsif release[:intent] == 'update' && row[:presence] == 'loaded' &&
+               ExtensionConsole.version_parts(id, row[:installed]) && !ExtensionConsole.newer?(id, release[:version], row[:installed])
               status(id, 'current', "目前使用 v#{row[:installed]}，沒有較新的正式版本。", release)
             elsif eligible_for_check?(id)
               status(id, 'error', INVENTORY_CHANGED)
             else
               reset_local_phase(id, row)
             end
-            return false
+            return :failed
           end
           if busy?
             status(id, OFFER_PHASE.fetch(release[:intent]), BUSY_MESSAGE, release)
-            return false
+            return :paused
           end
 
-          true
+          nil
+        end
+
+        def finish_install(job, outcome)
+          @install_job = nil
+          id = job.fetch(:id)
+          @releases.delete(id) unless outcome == :paused
+          if job[:batch]
+            if outcome == :paused
+              @batch[:phase] = 'paused'
+            else
+              @batch[:pending].shift
+              @batch.fetch(outcome) << id
+              @batch_offers.delete(id) if outcome == :installed
+              @batch[:phase] = 'finished' if @batch[:pending].empty?
+            end
+          elsif outcome == :installed && @batch[:failed].delete(id)
+            @batch[:installed] << id
+            @batch_offers.delete(id)
+          end
+          publish
+          advance_batch if job[:batch] && @batch[:phase] == 'running'
         end
 
         def status(id, phase, message, release = nil)
@@ -713,7 +897,13 @@ module StudioX4
 
         def busy?
           @busy.call
-        rescue StandardError
+        rescue StandardError, ScriptError
+          true
+        end
+
+        def warehouse?
+          @warehouse.call
+        rescue StandardError, ScriptError
           true
         end
 
