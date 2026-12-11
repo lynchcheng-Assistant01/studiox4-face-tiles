@@ -61,7 +61,8 @@ module FaceTiles
   class DatumTool
     TIMER_DELAY = 0.025
     TIME_SLICE = 0.035
-    PICK_DATUM = '點一個放樣基準點（Esc 取消）'.freeze
+    PICK_TOLERANCE = 0.001 # SketchUp inches
+    PICK_DATUM = '點一個放樣基準點。要從牆面或樑底起鋪，請點選取面的表面、邊或角（Esc 取消）'.freeze
 
     def initialize(request, opts)
       @request = request
@@ -73,6 +74,7 @@ module FaceTiles
     def activate
       @phase = :picking
       @datum = nil
+      @anchor = nil
       @active = true
       @suspended = false
       @changes = TileModelChanges.new
@@ -105,7 +107,7 @@ module FaceTiles
       return unless @phase == :picking
 
       point = @datum ? @ip2 : @ip
-      @datum ? point.pick(view, x, y, @ip) : point.pick(view, x, y)
+      @datum ? pick_direction_point(view, x, y) : point.pick(view, x, y)
       view.tooltip = point.valid? ? point.tooltip : ''
       view.invalidate
     end
@@ -114,15 +116,23 @@ module FaceTiles
       return unless @phase == :picking
 
       if @datum
-        @ip2.pick(view, x, y, @ip)
+        pick_direction_point(view, x, y)
         run(@ip2.position - @datum, view) if @ip2.valid?
       else
         @ip.pick(view, x, y)
         return unless @ip.valid?
 
+        anchor = picked_anchor(view, x, y)
+        if anchor == :ambiguous
+          view.tooltip = Sketchup.status_text = '請從要貼磚的一側，往該面內稍移再點，可吸附原來的邊或角。'
+          view.invalidate
+          return
+        end
+        @anchor = anchor
         @datum = @ip.position
+        prompt = @anchor ? '已指定起鋪面。點第二點決定面上的磚縫方向' : '已指定自由基準點。點第二點決定水平方向'
+        view.tooltip = Sketchup.status_text = "#{prompt}，或按 Enter／右鍵採用最長邊"
         view.invalidate
-        Sketchup.status_text = '點第二點決定磚縫方向，或按 Enter／右鍵採用最長邊'
       end
     end
 
@@ -140,7 +150,7 @@ module FaceTiles
 
     def getMenu(menu, *_args)
       if @datum && @phase == :picking
-        menu.add_item('採用地板最長邊') { onReturn(@request.model.active_view) }
+        menu.add_item(@anchor ? '採用最長邊' : '採用地板最長邊') { onReturn(@request.model.active_view) }
         menu.add_item('重選放樣基準點') { reset_datum }
       end
       menu.add_item('取消面磁磚分割') { cancel }
@@ -168,8 +178,10 @@ module FaceTiles
     def run(direction, view)
       return unless @active && @phase == :picking
 
-      if direction != :auto && Math.hypot(direction.x, direction.y) < 1e-9
-        Sketchup.status_text = '請再點一個水平方向不同的點，或按 Enter 採用最長邊。'
+      if direction != :auto && @request.current? && !@changes.changed? &&
+         !FaceTiles.layout_direction(@request.faces, direction, @anchor)
+        prompt = @anchor ? '請沿起鋪面再點另一點' : '請再點一個水平方向不同的點'
+        view.tooltip = Sketchup.status_text = "#{prompt}，或按 Enter 採用最長邊。"
         view.invalidate
         return
       end
@@ -181,7 +193,7 @@ module FaceTiles
       after_callback do
         next unless @phase == :queued && ready_to_plan?
 
-        @plan_steps = FaceTiles.to_enum(:prepare_plan, @request, @datum, direction, @opts)
+        @plan_steps = FaceTiles.to_enum(:prepare_plan, @request, @datum, direction, @opts, @anchor)
         @phase = :planning
         advance
       end
@@ -189,10 +201,104 @@ module FaceTiles
 
     private
 
+    def pick_direction_point(view, x, y)
+      @ip2.pick(view, x, y, @ip)
+      return unless @anchor && !@changes.changed?
+
+      face = @anchor[:face]
+      return unless face.valid?
+      if @ip2.valid?
+        delta = @ip2.position - @datum
+        return if (delta % face.normal).abs <= PICK_TOLERANCE && FaceTiles.layout_direction([face], delta, @anchor)
+      end
+
+      # Seen obliquely, the wall normal and a vertical grid line can coincide
+      # on screen. Keep an unconstrained snap only on the same visible surface.
+      return unless @request.current?
+      model = @request.model
+      scope = Array(model.active_path)
+      hit = model.raytest(view.pickray(x, y), true)
+      return unless hit && hit.last[0...-1] == scope && selected_face_at(hit.last.last, view, x, y) == face
+
+      @surface_ip ||= Sketchup::InputPoint.new
+      @surface_ip.pick(view, x, y)
+      return unless @surface_ip.valid?
+      path = @surface_ip.instance_path.to_a
+      return unless path.empty? || path[0...-1] == scope
+
+      @ip2.copy!(@surface_ip) if point_on_face?(face, @surface_ip.position)
+    end
+
+    def picked_anchor(view, x, y)
+      return unless @ip.respond_to?(:instance_path) && @request.current? && !@changes.changed?
+
+      model = @request.model
+      scope = Array(model.active_path)
+      ray = view.pickray(x, y)
+      inference = @ip.instance_path.to_a
+      # A component definition's faces and vertices are shared by its instances.
+      return if !inference.empty? && inference[0...-1] != scope
+
+      hit = model.raytest(ray, true)
+      if hit
+        path = hit.last
+        return unless path[0...-1] == scope
+
+        anchor = anchor_for_entity(path.last, ray, view, x, y)
+        return anchor if anchor
+
+        # Just outside a silhouette, the cursor may hit a wall behind the snap.
+        # A nearer or coincident surface blocks this fallback (SketchUp inches).
+        return if ((hit.first - @ip.position) % ray.last) <= PICK_TOLERANCE
+      end
+      return if inference.empty?
+
+      anchor_for_entity(@ip.vertex || @ip.edge || inference.last, ray, view, x, y)
+    end
+
+    def anchor_for_entity(entity, ray, view, x, y)
+      face = selected_face_at(entity, view, x, y)
+      return face if face.nil? || face == :ambiguous
+      return unless face.valid? && point_on_face?(face, @ip.position)
+
+      normal = face.normal
+      incidence = normal % ray.last
+      return :ambiguous if incidence.abs < 1e-9
+
+      { face: face, normal: incidence < 0 ? normal : FaceTiles.vscale(normal, -1), eye: ray.first }
+    end
+
+    def point_on_face?(face, point)
+      # InputPoint#face can describe a face behind an unrelated inference.
+      case face.classify_point(point)
+      when Sketchup::Face::PointInside, Sketchup::Face::PointOnFace,
+           Sketchup::Face::PointOnEdge, Sketchup::Face::PointOnVertex
+        true
+      end
+    end
+
+    def selected_face_at(entity, view, x, y)
+      return @request.faces.include?(entity) ? entity : nil if entity.is_a?(Sketchup::Face)
+      return unless entity.respond_to?(:faces)
+
+      faces = entity.faces & @request.faces
+      return faces.first if faces.length <= 1
+
+      helper = view.pick_helper
+      helper.do_pick(x, y)
+      face = helper.picked_face
+      # PickHelper paths begin in active_entities. A nested hit has extra elements.
+      return face if faces.include?(face) && helper.count.times.any? { |i| helper.path_at(i) == [face] }
+
+      :ambiguous
+    end
+
     def reset_datum
       return unless @active && !@suspended && @phase == :picking
 
       @datum = nil
+      @anchor = nil
+      @surface_ip = nil
       @ip = Sketchup::InputPoint.new
       @ip2 = Sketchup::InputPoint.new
       view = @request.model.active_view

@@ -8,13 +8,13 @@
 #
 # StudioX4 面磁磚分割 — main
 #
-# 用法：選取要貼磚的地板與牆面 → 指定放樣點與方向 → 貼磚。
+# 用法：選取要貼磚的牆面、地坪或樑底，點選放樣位置及方向。
 #
 # 幾何約定（Lynch 2026-08-06 拍板）
 #   * 「60×60 磚」的 60 是**模數**：網格 600 一格，勾縫 3mm 騎在格線上各佔 1.5mm，
 #     磚身實際 597。這樣地磚與牆磚的縫才會落在同一條 600 的線上。
 #   * 打底 20mm（整面一塊）＋ 磁磚 10mm（逐片），兩者皆可調。
-#   * 牆的垂直方向從完成面地板往上起算。
+#   * 有地坪時牆磚從完成地坪起排；獨立牆面依點選高度向上、向下排磚。
 #
 # 牆的長邊可獨立水平或垂直。標準模數一致時延續所有地坪垂直接縫，
 # 不同模數或斜交時使用實際地坪接縫作共同基準點。
@@ -34,7 +34,7 @@ module FaceTiles
   # 目的：打開檔案就知道是誰做的、用什麼參數做的。
   # 誠實話：這是**辨識與嚇阻**，不是防拷貝 —— Ruby 外掛是明碼，任何檢查都拿得掉。
   # 真正有用的是「戳印跟著幾何走」：屬性字典存在 .skp 裡，轉手、改名、重新群組都還在。
-  VERSION  = '1.13.0'
+  VERSION  = '1.13.1'
   TOOLNAME = 'X4面磁磚分割系統'
   SETTINGS_SECTION = 'StudioX4.FaceTiles'.freeze
   SETTINGS_KEY = 'LastSettings'.freeze
@@ -71,8 +71,7 @@ module FaceTiles
   L_TRIM_OUT_MM = 5.0    # 突出磚面多少
 
   # 排列方式 —— 錯縫（running bond）沿「面內第一軸」逐列位移。
-  # 地板：列沿 v 方向堆疊、沿 u 位移；牆：列由 FFL 往上堆疊、水平位移（＝實際貼法）。
-  # 相鄰的兩面牆列編號都從 FFL 起算，所以錯縫相位一致，牆與牆之間仍然接得起來。
+  # 地板沿 v 排列、沿 u 位移；牆面水平錯縫，列高從完成地坪或獨立放樣點起算。
   BOND_MODES = [
     [:stack,   0.0,       '齊縫（正貼，縫對縫）'],
     [:half,    1.0 / 2.0, '錯縫 1/2（工字砌 running bond）'],
@@ -145,8 +144,8 @@ module FaceTiles
   # 對外的「關於」：只講這是什麼、誰做的、去哪裡找我們。
   def self.about_text
     "StudioX4 面磁磚分割　v#{VERSION}\n\n" \
-    "選取房間的地板與牆面，一鍵依磁磚模數分割成 3D 磚塊；\n" \
-    "地磚與牆磚自動對縫，可選齊縫／錯縫與凸角收邊方式。\n\n" \
+    "可單獨選取牆面、地坪或樑底，在面上點選起排位置。\n" \
+    "地坪與牆面一起放樣時可依地磚接縫起排，並可選齊縫、錯縫與凸角收邊。\n\n" \
     "#{AUTHOR}\n#{URL}\n#{COPYRIGHT}\n\n" \
       "產生的每個群組都會記錄本次使用的參數，方便日後查對。\n" \
       "免費供非商業使用。修改及商業使用須另行授權。"
@@ -243,10 +242,9 @@ module FaceTiles
       base = (w % u).abs >= (w % v).abs ? u : v
       short, long = [pu, pv].minmax
       ph, pvt = ctx[:wall_orientation] == :vertical ? [short, long] : [long, short]
-      # 厚度方向：以地板輪廓判室內側（權威）；判不出來才退回「朝放樣點那一側」。
-      # 不信任面的法向朝向（畫圖翻面極常見），也不能只信放樣點（柱子的側面會判反）。
+      # 有地坪先判室內側；獨立牆或樑側採用點選面側及共邊方向。
       cen = face.bounds.center
-      sd  = interior_side(face, n0, ctx[:floorface], ctx[:work])
+      sd  = interior_side(face, n0, ctx[:floorface], ctx[:work]) || ctx[:side]
       sd  = ((vsub(datum, cen)) % n0) >= 0 ? 1.0 : -1.0 if sd.nil?
       n   = sd > 0 ? n0 : vscale(n0, -1.0)
       a2  = unit(vsub(z, vscale(n, z % n)))     # 面內的「上」
@@ -255,11 +253,13 @@ module FaceTiles
       return { ok: false, why: '面幾何退化，無法建立座標系' } unless a1c
       sgn = (a1c % base) >= 0 ? 1.0 : -1.0
       a1  = vscale(a1c, sgn)
-      # 原點：先投影到面平面，再沿面內「上」移到完成面地板高度
+      # 在原面內移到共同標高，斜牆也能保留正確的磚面位置。
       o0  = datum.project_to_plane(face.plane)
-      o   = a2.z.abs > 1e-9 ? o0.offset(a2, (ffl - o0.z.to_f) / a2.z) : o0
+      level = ctx[:independent] ? datum.z.to_f : ffl
+      o   = a2.z.abs > 1e-9 ? o0.offset(a2, (level - o0.z.to_f) / a2.z) : o0
       { ok: true, kind: :wall, n: n, o: o, a1: a1, a2: a2,
-        p1: ph, p2: pvt, off1: (o1.zero? ? 0.0 : -ph * 0.5), off2: 0.0 }
+        p1: ph, p2: pvt, off1: (o1.zero? ? 0.0 : -ph * 0.5),
+        off2: (ctx[:independent] && !o2.zero? ? -pvt * 0.5 : 0.0), independent: ctx[:independent] }
     end
   end
 
@@ -652,7 +652,7 @@ module FaceTiles
   end
 
   # Build the plan before starting an undoable model operation.
-  def self.prepare_plan(request, datum, dir, opts, &progress)
+  def self.prepare_plan(request, datum, dir, opts, anchor = nil, &progress)
     problem = request.problem
     return { ok: false, msg: problem } if problem
 
@@ -664,10 +664,7 @@ module FaceTiles
       work.record(:sources)
       face_signature(face)
     end
-    dir = auto_dir(faces, work) if dir == :auto
-    direction = unit(Geom::Vector3d.new(dir.x, dir.y, 0))
-    return { ok: false, msg: '兩點重合或方向垂直，無法決定磚縫方向。' } unless direction
-    frames, ffl, notes = face_frames(faces, datum, direction, options, neighbors, work)
+    frames, ffl, notes = face_frames(faces, datum, dir, options, neighbors, work, anchor)
     notes.concat(options[:adjustments])
 
     skipped = []
@@ -734,9 +731,8 @@ module FaceTiles
     points = frames.map { |face, _| face.vertices.map(&:position) }
     frames.each_with_index do |(_, fra), ia|
       next unless fra[:ok]
-      # 牆不貼到 FFL 以下（t 是沿面內「上」、從 FFL 起算）：否則會在地板構造背後
-      # 生出一片看不到的碎磚。t >= 0 ⇒ [c0, c1, c2, k] = [0, 0, 1, 0]
-      fra[:keeps] = fra[:kind] == :wall ? [[0.0, 0.0, 1.0, 0.0]] : []
+      # 有地板時 t = 0 是完成面；獨立牆的 t = 0 是放樣點，兩側都要鋪。
+      fra[:keeps] = fra[:kind] == :wall && !fra[:independent] ? [[0.0, 0.0, 1.0, 0.0]] : []
       boxes = []
       adds  = []
       corns = []
@@ -929,29 +925,56 @@ module FaceTiles
       mod_u_mm: mu, mod_v_mm: mv, grout_mm: g, tile_t_mm: tt, base_t_mm: bt }
   end
 
-  def self.auto_dir(faces, work = nil)
-    fl = faces.select { |f| f.normal.z.abs > HORIZ_COS }
-    pool = fl.empty? ? faces : fl
+  def self.auto_dir(faces, work = nil, picked = nil)
+    pool = picked ? [picked] : faces.select { |f| f.normal.z.abs > HORIZ_COS }
+    pool = faces if pool.empty?
     best = nil
     best_rank = nil
     pool.each do |f|
       f.outer_loop.edges.each do |e|
         work.record(:axes) if work
         edge = e.end.position - e.start.position
-        x, y = edge.x, edge.y
-        length = Math.hypot(x, y)
+        x, y, z = edge.x, edge.y, picked ? edge.z : 0.0
+        length = picked ? edge.length.to_f : Math.hypot(x, y)
         next if length < 1e-6
 
         # Normalize the direction and resolve equal lengths independently of loop order.
-        x, y = -x, -y if (x.abs < 1e-9 ? y : x).negative?
-        rank = [length.round(9), (x.abs / length).round(9), (y / length).round(9)]
+        x, y, z = -x, -y, -z if [x, y, z].find { |value| value.abs >= 1e-9 }.negative?
+        rank = [length.round(9), (x.abs / length).round(9), (y / length).round(9), (z / length).round(9)]
         next if best_rank && (rank <=> best_rank) <= 0
 
         best_rank = rank
-        best = Geom::Vector3d.new(x, y, 0)
+        best = Geom::Vector3d.new(x, y, z)
       end
     end
     best || Geom::Vector3d.new(1, 0, 0)
+  end
+
+  def self.layout_direction(faces, dir, anchor = nil, work = nil)
+    face = anchor[:face] if anchor && faces.include?(anchor[:face])
+    dir = auto_dir(faces, work, face) if dir == :auto
+    return unit(Geom::Vector3d.new(dir.x, dir.y, 0)) unless face
+
+    normal = face.normal
+    normal = vscale(normal, -1.0) if anchor[:normal] && (normal % anchor[:normal]).negative?
+    direction = unit(dir)
+    return unless direction
+    tangent = unit(vsub(direction, vscale(normal, direction % normal)))
+    return unless tangent
+
+    if normal.z.abs > HORIZ_COS
+      # frame_for projects this horizontal reference onto the surface. Undo
+      # that projection here so the resulting axis follows the exact pick.
+      axis = vsub(tangent, vscale(normal, tangent.z / normal.z))
+      return unit(Geom::Vector3d.new(axis.x, axis.y, 0))
+    end
+
+    # The wall tile setting fixes the two pitches. A vertical second pick can
+    # establish the wall's horizontal reference even when its XY delta is zero.
+    run = unit(Geom::Vector3d.new(0, 0, 1) * normal)
+    along = tangent % run
+    sign = along.abs > 1e-9 ? along : tangent.z
+    sign.negative? ? vscale(run, -1.0) : run
   end
 
   def self.report_result(r, model)
@@ -1084,8 +1107,8 @@ module FaceTiles
     label = '面磁磚分割…'
     action = proc { StudioX4.with_plugins_modeling_command('face_tiles') { prompt } }
     command = UI::Command.new(label, &action)
-    command.tooltip = '面磁磚分割'
-    command.status_bar_text = '選取牆面與地坪，依磁磚模數生成可對縫的立體磁磚。'
+    command.tooltip = '面磁磚分割（牆面、地坪、樑底）'
+    command.status_bar_text = '選取牆面、地坪或樑底，在面上指定放樣點與方向，依模數生成磁磚。'
     icon_path = File.join(__dir__, 'icons', 'tiles.svg')
     vector = icon_path if Sketchup.version.to_i >= 27 && File.file?(icon_path)
     command.small_icon = vector || File.join(__dir__, 'icons', 'tiles_24.png')

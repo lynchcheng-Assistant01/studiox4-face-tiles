@@ -34,7 +34,8 @@ module X4FaceTilesRelease
     end
     check.call(:clamp_feedback) do
       plan = FT.prepare_plan(req, p0, X_AXIS, options.merge(grout: 31))
-      plan[:ok] && plan[:notes].any? { |s| s.include?('勾縫') && s.include?('30') }
+      plan[:ok] && (plan[:options][:grout].to_f - 30.mm.to_f).abs < 1e-8 &&
+        plan[:notes].include?('勾縫寬由 3.1 調整為 3 cm。')
     end
     check.call(:inference) do
       ip = Struct.new(:tooltip) { def valid?; true; end; def pick(*); end }.new('測試端點')

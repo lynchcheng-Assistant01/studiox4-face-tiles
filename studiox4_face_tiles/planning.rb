@@ -37,7 +37,7 @@ module FaceTiles
   GRID_ALIGNMENT_TOLERANCE = 1e-9
   MIN_TILE_AREA_MM2 = 4
   HORIZONTAL_MODES = [
-    [:auto, '自動（共邊牆頂判為天花）'],
+    [:auto, '自動（依點選側或相鄰牆面）'],
     [:floor, '地板（水平面全部向上）'],
     [:ceiling, '天花（水平面全部向下）']
   ].freeze
@@ -92,6 +92,73 @@ module FaceTiles
     ends.include?(:ceiling) && !ends.include?(:floor) ? :ceiling : :floor
   end
 
+  # A lower wall edge can meet either a room floor or a beam soffit. A pick
+  # on that wall can distinguish the two when its view is above/below the plane.
+  def self.picked_horizontal_roles(faces, horizontal, neighbors, index, anchor)
+    roles = {}
+    if horizontal[index]
+      roles[index] = anchor[:normal].z.negative? ? :ceiling : :floor
+    elsif (eye = anchor[:eye])
+      neighbors[index].each_key do |j|
+        next unless horizontal[j]
+
+        face = faces[j]
+        n = face.normal
+        above = ((eye - face.vertices.first.position) % n) * (n.z.negative? ? -1.0 : 1.0)
+        roles[j] = above.positive? ? :floor : :ceiling if above.abs > mm(0.01)
+      end
+    end
+    # A slab/soffit may be split into multiple connected faces.
+    queue = roles.keys
+    queue.each do |i|
+      neighbors[i].each_key do |j|
+        next unless horizontal[j] && !roles.key?(j)
+
+        roles[j] = roles[i]
+        queue << j
+      end
+    end
+    roles
+  end
+
+  # Around a shared edge, consistently oriented face loops run in opposite
+  # directions. This carries the picked side around a corner even if one of
+  # the source faces is reversed. Junctions with more than two faces are ambiguous.
+  def self.connected_face_sides(faces, neighbors, index, seed_side, work)
+    sides = { index => seed_side }
+    reference = faces[index]
+    n = reference.normal
+    if n.z.abs <= HORIZ_COS
+      # A doorway can separate coplanar wall pieces completely.
+      point = reference.vertices.first.position
+      faces.each_with_index do |face, j|
+        next if j == index
+
+        work.record(:classifications)
+        dot = face.normal % n
+        next unless dot.abs >= 1.0 - 1e-9
+        next if ((face.vertices.first.position - point) % n).abs > mm(0.01)
+
+        sides[j] = dot.negative? ? -seed_side : seed_side
+      end
+    end
+    queue = sides.keys
+    queue.each do |i|
+      neighbors[i].each do |j, shared|
+        next if sides.key?(j)
+
+        work.record(:classifications, shared.length)
+        edge = shared.find { |candidate| candidate.faces.length == 2 }
+        next unless edge
+
+        flip = edge.reversed_in?(faces[i]) == edge.reversed_in?(faces[j])
+        sides[j] = flip ? -sides[i] : sides[i]
+        queue << j
+      end
+    end
+    sides
+  end
+
   def self.wall_levels(roles, bounds, neighbors, floor_ids, work)
     levels = Array.new(roles.length)
     walls = roles.each_index.select { |i| roles[i] == :wall }
@@ -138,11 +205,45 @@ module FaceTiles
     levels
   end
 
-  def self.face_frames(faces, datum, u, opts, neighbors, work)
+  # Only a real floor in the picked wall's connected run establishes a room
+  # grid. A soffit or a disconnected selection keeps its own reference face.
+  def self.connected_floor?(index, roles, neighbors)
+    return true if roles[index] == :floor
+    return false unless roles[index] == :wall && roles.include?(:floor)
+
+    visited = { index => true }
+    queue = [index]
+    queue.each do |wall|
+      neighbors[wall].each_key do |other|
+        return true if roles[other] == :floor
+        next unless roles[other] == :wall && !visited[other]
+
+        visited[other] = true
+        queue << other
+      end
+    end
+    false
+  end
+
+  def self.face_frames(faces, datum, dir, opts, neighbors, work, anchor = nil)
     bounds = faces.map { |face| [face.bounds.min.z.to_f, face.bounds.max.z.to_f] }
     horizontal = faces.map { |face| face.normal.z.abs > HORIZ_COS }
+    picked = faces.index(anchor[:face]) if anchor && anchor[:normal]
+    picked_roles = picked && opts[:horizontal] == :auto ? picked_horizontal_roles(faces, horizontal, neighbors, picked, anchor) : {}
     roles = horizontal.each_index.map do |i|
-      horizontal[i] ? horizontal_role(i, horizontal, bounds, neighbors, opts[:horizontal]) : :wall
+      horizontal[i] ? picked_roles[i] || horizontal_role(i, horizontal, bounds, neighbors, opts[:horizontal]) : :wall
+    end
+    # Enter in a room follows the longest horizontal edge across the selection.
+    # Explicit two-point directions always use the picked plane.
+    room_auto = dir == :auto && picked && connected_floor?(picked, roles, neighbors)
+    u = layout_direction(faces, dir, room_auto ? nil : anchor, work)
+    raise GenerationError, '兩點在放樣面上的位置重合，請重選磚縫方向。' unless u
+
+    sides = {}
+    if picked
+      n = faces[picked].normal
+      direction = horizontal[picked] ? (roles[picked] == :ceiling ? -n.z : n.z) : n % anchor[:normal]
+      sides = connected_face_sides(faces, neighbors, picked, direction.negative? ? -1.0 : 1.0, work)
     end
     floor_ids = roles.each_index.select { |i| roles[i] == :floor }
     levels = wall_levels(roles, bounds, neighbors, floor_ids, work)
@@ -159,6 +260,7 @@ module FaceTiles
       else
         local_level, local_floors = levels[i]
         wall_context = ctx.merge(role: :wall, ffl: local_level + thickness,
+                                 independent: !picked.nil? && local_floors.empty?, side: sides[i],
                                  wall_orientation: opts[:wall_orientation],
                                  floorface: local_floors.map { |j| faces[j] })
         [face, frame_for(face, wall_context)]
@@ -193,7 +295,9 @@ module FaceTiles
     end
     inherit_wall_seams(frames, neighbors, seam_seeds)
     notes = []
-    if floor_ids.empty? && roles.include?(:wall)
+    if picked && floor_ids.empty? && roles.include?(:wall)
+      notes << '牆磚以放樣點高度起排，上下鋪至牆面邊界。'
+    elsif floor_ids.empty? && roles.include?(:wall)
       notes << '未選取地板，相連的牆面以該區最低點計算完成面高度。'
     elsif floor_ids.map { |i| (to_mm(bounds[i][0]) * 10).round }.uniq.length > 1
       notes << '偵測到多個地板標高，牆磚依相鄰地板的完成面起算。'
@@ -204,7 +308,7 @@ module FaceTiles
     notes << "#{shared} 面牆以一條地坪接縫起排。受模數或夾角影響，其餘接縫不一定重合。" if shared.positive?
     notes << "#{missing} 面牆與地坪的共邊上沒有可用接縫，改用放樣點起排。" if missing.positive?
     notes << "#{continuous} 面牆沿用同平面的相連牆磚縫，地坪的接縫可能不同。" if continuous.positive?
-    finished_floor = slab + thickness unless roles.all? { |role| role == :ceiling }
+    finished_floor = slab + thickness if !floor_ids.empty? || (!picked && roles.include?(:wall))
     [frames, finished_floor, notes]
   end
 

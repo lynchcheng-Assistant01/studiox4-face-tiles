@@ -19,13 +19,13 @@ module StudioX4
     unless defined?(@loaded) && @loaded
       ROOT = File.join(File.dirname(__FILE__), 'studiox4_face_tiles')
       ext = SketchupExtension.new('X4面磁磚分割系統', File.join(ROOT, 'main'))
-      ext.description = '選取房間的多個面（地板＋牆面，角度不限），指定放樣點後依磁磚模數一鍵分割；' \
+      ext.description = '選取要貼磚的牆面、地板或樑底，在面上指定放樣點與方向後依磁磚模數分割；' \
                         '地磚與牆磚自動對縫，對不到的面明確警示。打底＋磁磚雙層 3D，厚度可調；' \
                         '支援齊縫／錯縫（running bond）與三種凸角收法。' \
                         '產生的每個群組都帶 StudioX4 數位戳印。' \
                         '免費供非商業使用，修改及商業使用須另行授權。' \
                         'https://www.studiox4.com'
-      ext.version   = '1.13.0'
+      ext.version   = '1.13.1'
       ext.creator   = 'StudioX4 乘四建築師事務所（www.studiox4.com）'
       ext.copyright = '© 2026 StudioX4 — https://www.studiox4.com'
       Sketchup.register_extension(ext, true)
